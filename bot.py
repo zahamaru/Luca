@@ -277,7 +277,8 @@ async def _rebuild_episodes_clean():
                 if len(piece) >= 20:
                     key = re.sub(r"\s+", " ", piece.lower())[:300]
                     if key not in seen:
-                        seen[key] = (row["username"] or "Unknown", piece)
+                        m = re.search(r"User \(([^)]+)\)", piece)
+                        seen[key] = (m.group(1) if m else (row["username"] or "Unknown"), piece)
         chunks = list(seen.values())
         print(f"Episode rebuild: distilling {len(chunks)} unique saved turns into clean memories...")
         new_eps = []
@@ -329,61 +330,88 @@ def _is_filler_turn(chunk):
     return False
 
 async def _tidy_memory_file():
-    """FULL TIDY of Luca's memory file (Fire Phoenix, 2026-11-29),
-    run once in the background (luca_meta marker 'memory_tidy'):
-    a backup of user_memory is saved in Postgres first; then, per
-    person - exact duplicate turns are removed (first copy kept,
-    order preserved), empty and pure-filler turns are dropped, and
-    rows that are the same person under several user ids (same
-    username) are folded into their biggest row. The tidied memories
-    are written back to the SQLite fallback file too, and the clean
-    episode rebuild re-runs from the tidied file afterwards."""
+    """MEMORY FILE RESTORE + TIDY v2 (Fire Phoenix, 2026-11-29).
+    The first tidy (full-v1) folded rows by USERNAME - a mistake:
+    Luca's stored usernames are unreliable (dozens of different
+    people's rows are labelled 'zahamaru'), so different people got
+    merged into one blob. This version first RESTORES user_memory
+    from the pre-tidy backup (user_memory_backup_full_tidy, marker
+    'memory_restore' = 'v1') and writes the restored rows back to
+    the SQLite fallback too. Then it tidies PER USER_ID - the only
+    true key: duplicate turns inside a person's own memory are
+    removed (first copy kept, order preserved), empty and
+    pure-filler turns dropped, and each row's username label is
+    repaired from the name its own turns actually use
+    ('User (Name): ...'). Nothing is ever merged across user_ids.
+    A fresh backup is saved as user_memory_backup_tidy_v2 first."""
     try:
         async with DB_POOL.acquire() as conn:
+            restored = await conn.fetchval("SELECT value FROM luca_meta WHERE key = 'memory_restore';")
+            if restored != "v1":
+                has_backup = await conn.fetchval("SELECT to_regclass('user_memory_backup_full_tidy');")
+                if has_backup:
+                    backup_rows = await conn.fetch("SELECT user_id, username, memory FROM user_memory_backup_full_tidy;")
+                    async with conn.transaction():
+                        await conn.execute("DELETE FROM user_memory;")
+                        for r in backup_rows:
+                            await conn.execute("INSERT INTO user_memory (user_id, username, memory) VALUES ($1, $2, $3);", r["user_id"], r["username"], r["memory"])
+                        await conn.execute("INSERT INTO luca_meta (key, value) VALUES ('memory_restore', 'v1') ON CONFLICT(key) DO UPDATE SET value = 'v1';")
+                        await conn.execute("DELETE FROM luca_meta WHERE key IN ('memory_tidy', 'episodes_format');")
+                    try:
+                        lite = sqlite3.connect(db_path)
+                        lite.execute("DELETE FROM user_memory")
+                        lite.executemany("INSERT INTO user_memory (user_id, username, memory) VALUES (?, ?, ?)", [(r["user_id"], r["username"], r["memory"]) for r in backup_rows])
+                        lite.commit()
+                        lite.close()
+                    except Exception as e:
+                        print(f"Memory restore SQLite write-back error: {e}")
+                    print(f"Memory restore: user_memory restored from pre-tidy backup ({len(backup_rows)} rows).")
             done = await conn.fetchval("SELECT value FROM luca_meta WHERE key = 'memory_tidy';")
-            if done == "full-v1":
+            if done == "full-v2":
                 await _rebuild_episodes_clean()
                 return
             rows = await conn.fetch("SELECT user_id, username, memory FROM user_memory;")
             if not rows:
                 return
-            await conn.execute("DROP TABLE IF EXISTS user_memory_backup_full_tidy;")
-            await conn.execute("CREATE TABLE user_memory_backup_full_tidy AS SELECT * FROM user_memory;")
-        # group rows by username: the same person under several ids
-        groups = {}
-        for row in rows:
-            groups.setdefault((row["username"] or "Unknown").strip().lower(), []).append(row)
+            await conn.execute("DROP TABLE IF EXISTS user_memory_backup_tidy_v2;")
+            await conn.execute("CREATE TABLE user_memory_backup_tidy_v2 AS SELECT * FROM user_memory;")
         tidied = []
-        folded_rows = 0
         total_before = 0
         total_after = 0
-        for key, grows in groups.items():
-            grows.sort(key=lambda r: len((r["memory"] or "").split(" | ")), reverse=True)
-            canonical = grows[0]
-            folded_rows += len(grows) - 1
+        labels_fixed = 0
+        for row in rows:
             seen = set()
             kept = []
-            for row in grows:
-                for piece in (row["memory"] or "").split(" | "):
-                    total_before += 1
-                    piece = piece.strip()
-                    if len(piece) < 20:
-                        continue
-                    norm = re.sub(r"\s+", " ", piece.lower())
-                    if norm in seen:
-                        continue
-                    if _is_filler_turn(piece):
-                        continue
-                    seen.add(norm)
-                    kept.append(piece)
+            names = {}
+            for piece in (row["memory"] or "").split(" | "):
+                total_before += 1
+                piece = piece.strip()
+                if len(piece) < 20:
+                    continue
+                norm = re.sub(r"\s+", " ", piece.lower())
+                if norm in seen:
+                    continue
+                if _is_filler_turn(piece):
+                    continue
+                seen.add(norm)
+                kept.append(piece)
+                m = re.search(r"User \(([^)]+)\)", piece)
+                if m:
+                    names[m.group(1)] = names.get(m.group(1), 0) + 1
             total_after += len(kept)
-            tidied.append((canonical["user_id"], canonical["username"], " | ".join(kept)))
+            username = row["username"]
+            if names:
+                best = max(names, key=names.get)
+                if best != username:
+                    labels_fixed += 1
+                    username = best
+            tidied.append((row["user_id"], username, " | ".join(kept)))
         async with DB_POOL.acquire() as conn:
             async with conn.transaction():
                 await conn.execute("DELETE FROM user_memory;")
                 for user_id, username, memory in tidied:
                     await conn.execute("INSERT INTO user_memory (user_id, username, memory) VALUES ($1, $2, $3);", user_id, username, memory)
-                await conn.execute("INSERT INTO luca_meta (key, value) VALUES ('memory_tidy', 'full-v1') ON CONFLICT(key) DO UPDATE SET value = 'full-v1';")
+                await conn.execute("INSERT INTO luca_meta (key, value) VALUES ('memory_tidy', 'full-v2') ON CONFLICT(key) DO UPDATE SET value = 'full-v2';")
                 await conn.execute("DELETE FROM luca_meta WHERE key = 'episodes_format';")
         # mirror the tidied memories back into the SQLite fallback file
         try:
@@ -394,7 +422,7 @@ async def _tidy_memory_file():
             lite.close()
         except Exception as e:
             print(f"Memory tidy SQLite write-back error: {e}")
-        print(f"Memory tidy: {len(rows)} rows -> {len(tidied)} people ({folded_rows} duplicate-identity rows folded), {total_before} turns -> {total_after} turns kept. Backup saved as user_memory_backup_full_tidy.")
+        print(f"Memory tidy v2: {len(rows)} people kept separate, {total_before} turns -> {total_after} turns kept, {labels_fixed} name labels repaired. Backup saved as user_memory_backup_tidy_v2.")
         await _rebuild_episodes_clean()
     except Exception as e:
         print(f"Memory tidy error: {e}")
