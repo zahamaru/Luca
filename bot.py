@@ -84,13 +84,13 @@ CREATE TABLE IF NOT EXISTS user_memory (
 """)
 db.commit()
 
-def get_user_memory(user_id):
+def _get_user_memory_sqlite(user_id):
     cursor.execute("SELECT memory FROM user_memory WHERE user_id = ?", (str(user_id),))
     row = cursor.fetchone()
     return row[0] if row else "No previous memories recorded."
 
-def update_user_memory(user_id, username, new_fact):
-    existing = get_user_memory(user_id)
+def _update_user_memory_sqlite(user_id, username, new_fact):
+    existing = _get_user_memory_sqlite(user_id)
     if existing == "No previous memories recorded.":
         updated = new_fact
     else:
@@ -102,10 +102,178 @@ def update_user_memory(user_id, username, new_fact):
     """, (str(user_id), username, updated, updated))
     db.commit()
 
+# ---------------------------------------------------------
+# POSTGRES MEMORY DATABASE (Railway) - the same memory system as
+# Marvin's: a real database holding Luca's per-person memories, his
+# conversation log, and an episodes table whose memories carry Voyage
+# embeddings (meaning fingerprints), so the closest memories can be
+# recalled by meaning on every message. When DATABASE_URL is set and
+# the pool connects, Postgres is the source of truth; the SQLite file
+# stays as an untouched fallback. On first boot the SQLite data is
+# copied across once (only into empty Postgres tables, never
+# overwriting), and his saved memories are seeded in as episodes.
+# New episode write paths (e.g. Kieran's custom memory command) plug
+# into luca_episodes + _save_episode below.
+# ---------------------------------------------------------
+DATABASE_URL = os.getenv("DATABASE_URL")
+VOYAGE_API_KEY = os.getenv("VOYAGE_API_KEY")
+DB_POOL = None
+_pg_ready = False
+_voyage_client = None
+if VOYAGE_API_KEY:
+    try:
+        import voyageai
+        _voyage_client = voyageai.Client(api_key=VOYAGE_API_KEY)
+    except Exception as e:
+        print(f"Voyage client error: {e}")
+
+async def _voyage_embed(texts, input_type):
+    """Embed a list of texts with voyage-4. Returns a list of vectors,
+    or None when Voyage is unavailable."""
+    if not _voyage_client or not texts:
+        return None
+    try:
+        result = await asyncio.to_thread(_voyage_client.embed, texts, model="voyage-4", input_type=input_type)
+        return result.embeddings
+    except Exception as e:
+        print(f"Voyage embed error: {e}")
+        return None
+
+def _vector_str(vec):
+    return "[" + ",".join(map(str, vec)) + "]"
+
+async def _save_episode(speaker, content):
+    """Save one memory episode with its embedding. This is the write
+    path Kieran's custom memory command will use."""
+    if not DB_POOL:
+        return False
+    vectors = await _voyage_embed([content[:4000]], "document")
+    if not vectors:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO luca_episodes (speaker, content, embedding) VALUES ($1, $2, CAST($3 AS vector));",
+                speaker or "Unknown", content[:8000], _vector_str(vectors[0]),
+            )
+        return True
+    except Exception as e:
+        print(f"Episode save error: {e}")
+        return False
+
+async def _migrate_sqlite_to_pg():
+    """One-time copy of the SQLite data into Postgres, only where the
+    Postgres table is still empty. The SQLite file is only read."""
+    try:
+        src = sqlite3.connect(db_path)
+        async with DB_POOL.acquire() as conn:
+            pg_users = await conn.fetchval("SELECT COUNT(*) FROM user_memory;")
+            sqlite_users = src.execute("SELECT COUNT(*) FROM user_memory").fetchall()
+            if pg_users == 0:
+                rows = src.execute("SELECT user_id, username, memory FROM user_memory").fetchall()
+                if rows:
+                    await conn.executemany("INSERT INTO user_memory (user_id, username, memory) VALUES ($1, $2, $3) ON CONFLICT(user_id) DO NOTHING;", rows)
+                    print(f"Memory migration: copied {len(rows)} user memories from SQLite to Postgres.")
+            pg_log = await conn.fetchval("SELECT COUNT(*) FROM luca_conversation_log;")
+            if pg_log == 0:
+                rows = src.execute("SELECT created_at, kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message, luca_reply, partner_id FROM luca_conversation_log").fetchall()
+                if rows:
+                    fixed = [((r[0] + "+00") if r[0] else None,) + tuple(r[1:]) for r in rows]
+                    await conn.executemany("INSERT INTO luca_conversation_log (created_at, kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message, luca_reply, partner_id) VALUES (CAST($1 AS timestamptz), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);", fixed)
+                    print(f"Memory migration: copied {len(rows)} conversation log rows from SQLite to Postgres.")
+        src.close()
+    except Exception as e:
+        print(f"SQLite -> Postgres migration error: {e}")
+
+async def _seed_episodes():
+    """Seed luca_episodes from his saved per-person memories, once,
+    so meaning-based recall works over his real history from day one."""
+    try:
+        async with DB_POOL.acquire() as conn:
+            count = await conn.fetchval("SELECT COUNT(*) FROM luca_episodes;")
+            if count and count > 0:
+                return
+            rows = await conn.fetch("SELECT username, memory FROM user_memory;")
+        chunks = []
+        for row in rows:
+            for piece in (row["memory"] or "").split(" | "):
+                piece = piece.strip()
+                if len(piece) >= 20:
+                    chunks.append((row["username"] or "Unknown", piece))
+        seeded = 0
+        for i in range(0, len(chunks), 50):
+            batch = chunks[i:i + 50]
+            vectors = await _voyage_embed([c[1][:4000] for c in batch], "document")
+            if not vectors:
+                continue
+            async with DB_POOL.acquire() as conn:
+                for (speaker, content), vec in zip(batch, vectors):
+                    await conn.execute(
+                        "INSERT INTO luca_episodes (speaker, content, embedding) VALUES ($1, $2, CAST($3 AS vector));",
+                        speaker, content[:8000], _vector_str(vec),
+                    )
+                    seeded += 1
+        if seeded:
+            print(f"Episode seeding: {seeded} memories fingerprinted into luca_episodes.")
+    except Exception as e:
+        print(f"Episode seeding error: {e}")
+
+async def init_pg_memory():
+    global DB_POOL, _pg_ready
+    if _pg_ready or not DATABASE_URL:
+        return
+    try:
+        import asyncpg
+        DB_POOL = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=5)
+        async with DB_POOL.acquire() as conn:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+            await conn.execute("CREATE TABLE IF NOT EXISTS user_memory (user_id TEXT PRIMARY KEY, username TEXT, memory TEXT);")
+            await conn.execute("CREATE TABLE IF NOT EXISTS luca_conversation_log (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ DEFAULT now(), kind TEXT, scope TEXT, guild_id BIGINT, channel_id BIGINT, channel_name TEXT, user_id BIGINT, user_name TEXT, user_message TEXT, luca_reply TEXT, partner_id BIGINT);")
+            await conn.execute("CREATE TABLE IF NOT EXISTS luca_episodes (id BIGSERIAL PRIMARY KEY, speaker TEXT, content TEXT, embedding vector(1024), created_at TIMESTAMPTZ DEFAULT now());")
+        await _migrate_sqlite_to_pg()
+        await _seed_episodes()
+        _pg_ready = True
+        print("Postgres memory database connected (Railway) - Luca's memories live there now.")
+    except Exception as e:
+        print(f"Postgres memory init error: {e}")
+        DB_POOL = None
+
+async def get_user_memory(user_id):
+    if DB_POOL:
+        try:
+            async with DB_POOL.acquire() as conn:
+                row = await conn.fetchrow("SELECT memory FROM user_memory WHERE user_id = $1;", str(user_id))
+            if row:
+                return row["memory"]
+            return "No previous memories recorded."
+        except Exception as e:
+            print(f"Memory read error: {e}")
+    return _get_user_memory_sqlite(user_id)
+
+async def update_user_memory(user_id, username, new_fact):
+    if DB_POOL:
+        try:
+            existing = await get_user_memory(user_id)
+            if existing == "No previous memories recorded.":
+                updated = new_fact
+            else:
+                updated = existing + " | " + new_fact
+            async with DB_POOL.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO user_memory (user_id, username, memory) VALUES ($1, $2, $3) ON CONFLICT(user_id) DO UPDATE SET memory = $3, username = $2;",
+                    str(user_id), username, updated,
+                )
+            return
+        except Exception as e:
+            print(f"Memory update error: {e}")
+    _update_user_memory_sqlite(user_id, username, new_fact)
+
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     print("------")
+    await init_pg_memory()
     global _communarti_started
     if COMMUNARTI_API_KEY and not _communarti_started:
         _communarti_started = True
@@ -296,7 +464,18 @@ async def log_activity(text):
     except Exception as e:
         print(f"Activity mirror error: {e}")
 
-def _record_conv(kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message=None, luca_reply=None, partner_id=None):
+async def _record_conv(kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message=None, luca_reply=None, partner_id=None):
+    if DB_POOL:
+        try:
+            async with DB_POOL.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO luca_conversation_log (kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message, luca_reply, partner_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);",
+                    kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message, luca_reply, partner_id,
+                )
+            return
+        except Exception as e:
+            print(f"Conversation log error: {e}")
+            return
     try:
         cursor.execute(
             "INSERT INTO luca_conversation_log (kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message, luca_reply, partner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -310,7 +489,7 @@ async def log_activity_event(message, is_dm):
     """Record a command Luca carried out (kind='activity') and post it to
     the activity feed: who ran it, where, and the full text."""
     user_name = message.author.display_name
-    _record_conv("activity", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", message.author.id, user_name, user_message=message.content or "")
+    await _record_conv("activity", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", message.author.id, user_name, user_message=message.content or "")
     where = "DM" if is_dm else f"#{getattr(message.channel, 'name', 'channel')}"
     await log_activity(f"🛠️ **{user_name}** ran a command - {where} · {_now_et()}\n`{message.content}`")
 
@@ -321,7 +500,7 @@ async def log_message_event(message, is_dm):
     user_message = message.content or ""
     if not user_message and message.attachments:
         user_message = "[media attachment]"
-    _record_conv("message", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", message.author.id, user_name, user_message=user_message)
+    await _record_conv("message", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", message.author.id, user_name, user_message=user_message)
     where = "DM" if is_dm else f"#{getattr(message.channel, 'name', 'channel')}"
     shown = user_message if len(user_message) <= 1700 else user_message[:1700] + " …[full text in the database log]"
     await _mirror_to_monitoring(message.author.id, user_name, f"**{user_name}** - {where} · {_now_et()}\n{shown}")
@@ -330,7 +509,7 @@ async def log_reply_event(message, reply_text, is_dm):
     """Record one of Luca's replies (kind='reply') and mirror it into the
     channel of the person he is replying to."""
     partner_name = message.author.display_name
-    _record_conv("reply", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", bot.user.id, "Luca", luca_reply=reply_text, partner_id=message.author.id)
+    await _record_conv("reply", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", bot.user.id, "Luca", luca_reply=reply_text, partner_id=message.author.id)
     shown = reply_text if len(reply_text) <= 1700 else reply_text[:1700] + " …[full text in the database log]"
     await _mirror_to_monitoring(message.author.id, partner_name, f"**Luca** - reply to {partner_name} · {_now_et()}\n{shown}")
 @bot.event
@@ -414,7 +593,17 @@ async def on_message(message):
             user_message = message.content
             user_id = str(message.author.id)
             username = message.author.name
-            past_memory = get_user_memory(user_id)
+            past_memory = await get_user_memory(user_id)
+            if DB_POOL and _voyage_client:
+                try:
+                    _qvec = await _voyage_embed([user_message or "Media"], "query")
+                    if _qvec:
+                        async with DB_POOL.acquire() as conn:
+                            _rows = await conn.fetch("SELECT content FROM luca_episodes ORDER BY embedding <=> CAST($1 AS vector) LIMIT 5;", _vector_str(_qvec[0]))
+                        if _rows:
+                            past_memory += "\n\n[Other memories of yours that feel close to this moment]:\n" + "\n".join([f"- {r['content']}" for r in _rows])
+                except Exception as e:
+                    print(f"Memory recall error: {e}")
 
             # Construct labeled sender context for multi-speaker management
             sender_label = f"[Message from {username}]: "
@@ -647,7 +836,7 @@ Your Dad (@Zahamaru) is your complete exception: whenever you are talking to you
         
         full_turn = f"User ({username}): {user_message}\nLuca: {reply_text}"
         await log_reply_event(message, reply_text, not message.guild)
-        update_user_memory(str(user_id), username, full_turn)
+        await update_user_memory(str(user_id), username, full_turn)
 
 
 # ---------------------------------------------------------
@@ -928,6 +1117,21 @@ async def video(ctx, *, prompt: str = "Luca dancing under neon lights in the San
 async def convlog(ctx):
     if ctx.author.id not in ADMIN_IDS:
         return
+    if DB_POOL:
+        try:
+            async with DB_POOL.acquire() as conn:
+                total = await conn.fetchval("SELECT COUNT(*) FROM luca_conversation_log WHERE kind = 'message';")
+                people = await conn.fetchval("SELECT COUNT(DISTINCT user_id) FROM luca_conversation_log WHERE kind = 'message';")
+                latest = await conn.fetchrow("SELECT created_at, user_name, user_message FROM luca_conversation_log WHERE kind = 'message' ORDER BY id DESC LIMIT 1;")
+            if latest:
+                preview = (latest["user_message"] or "")[:80]
+                await ctx.send(f"🎙️ **Conversation log:** {total} messages recorded from {people} people. Latest: {latest['created_at']:%Y-%m-%d %H:%M:%S} UTC - {latest['user_name']}: \"{preview}\"")
+            else:
+                await ctx.send("🎙️ **Conversation log:** 0 messages recorded so far.")
+        except Exception as e:
+            print(f"convlog error: {e}")
+            await ctx.send("🎙️ Conversation log check glitched - see the console.")
+        return
     try:
         cursor.execute("SELECT COUNT(*) FROM luca_conversation_log WHERE kind = 'message';")
         total = cursor.fetchone()[0]
@@ -943,6 +1147,35 @@ async def convlog(ctx):
     except Exception as e:
         print(f"convlog error: {e}")
         await ctx.send("🎙️ Conversation log check glitched - see the console.")
+
+@bot.command(name="searchmem")
+async def searchmem(ctx, *, query: str):
+    """Same as Marvin's !searchmem: find memories by meaning."""
+    if not DB_POOL:
+        return
+    vectors = await _voyage_embed([query], "query")
+    if not vectors:
+        await ctx.send("🔍 Memory search needs Voyage - it is not reachable right now.")
+        return
+    async with DB_POOL.acquire() as conn:
+        rows = await conn.fetch("SELECT content FROM luca_episodes ORDER BY embedding <=> CAST($1 AS vector) LIMIT 5;", _vector_str(vectors[0]))
+    if rows:
+        await ctx.send("🔍 **Memory Scan Results:**\n" + "\n".join([f"• {r['content']}" for r in rows]))
+    else:
+        await ctx.send("🔍 No matching memories found.")
+
+@bot.command(name="recallall")
+async def recallall(ctx):
+    """Same as Marvin's !recallall: dump the episode memory core."""
+    if not DB_POOL:
+        return
+    async with DB_POOL.acquire() as conn:
+        rows = await conn.fetch("SELECT speaker, content FROM luca_episodes ORDER BY id ASC;")
+    if rows:
+        text = "\n".join([f"**{i+1}.** [{r['speaker']}] {r['content']}" for i, r in enumerate(rows)])
+        await ctx.send(f"🧠 **Memory Core Dump:**\n{text[:1900]}")
+    else:
+        await ctx.send("🧠 Memory core is empty.")
 
 @bot.command(name="stop")
 async def stop_luca(ctx):
