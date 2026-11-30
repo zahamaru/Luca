@@ -282,7 +282,9 @@ async def _rebuild_episodes_clean():
         print(f"Episode rebuild: distilling {len(chunks)} unique saved turns into clean memories...")
         new_eps = []
         failed = 0
-        for speaker, chunk in chunks:
+        for _i, (speaker, chunk) in enumerate(chunks):
+            if _i and _i % 50 == 0:
+                print(f"Episode rebuild: {_i}/{len(chunks)} turns distilled so far...")
             notes = await _distill_chunk_to_memories(speaker, chunk)
             if notes is None:
                 failed += 1
@@ -313,6 +315,90 @@ async def _rebuild_episodes_clean():
     except Exception as e:
         print(f"Episode rebuild error: {e}")
 
+_FILLER_WORDS = {"ok", "okay", "kk", "lol", "lmao", "yeah", "yep", "yes", "no", "nope", "hi", "hello", "hey", "thanks", "thank you", "ty", "cool", "nice", "wow", "haha", "ha", "oh", "sure", "alright", "good", "great", "💛", "😂", "⚡", "👍", "❤️", "🔥"}
+
+def _is_filler_turn(chunk):
+    """A turn that is only a greeting/filler word from the user plus a
+    short reaction from Luca carries no memory worth keeping."""
+    parts = re.split(r"\nLuca:\s*", chunk, maxsplit=1)
+    user_part = re.sub(r"^User \([^)]*\):\s*", "", parts[0]).strip().lower().strip(".!… ")
+    if user_part in _FILLER_WORDS:
+        luca_part = parts[1].strip() if len(parts) > 1 else ""
+        if len(luca_part) <= 40:
+            return True
+    return False
+
+async def _tidy_memory_file():
+    """FULL TIDY of Luca's memory file (Fire Phoenix, 2026-11-29),
+    run once in the background (luca_meta marker 'memory_tidy'):
+    a backup of user_memory is saved in Postgres first; then, per
+    person - exact duplicate turns are removed (first copy kept,
+    order preserved), empty and pure-filler turns are dropped, and
+    rows that are the same person under several user ids (same
+    username) are folded into their biggest row. The tidied memories
+    are written back to the SQLite fallback file too, and the clean
+    episode rebuild re-runs from the tidied file afterwards."""
+    try:
+        async with DB_POOL.acquire() as conn:
+            done = await conn.fetchval("SELECT value FROM luca_meta WHERE key = 'memory_tidy';")
+            if done == "full-v1":
+                await _rebuild_episodes_clean()
+                return
+            rows = await conn.fetch("SELECT user_id, username, memory FROM user_memory;")
+            if not rows:
+                return
+            await conn.execute("DROP TABLE IF EXISTS user_memory_backup_full_tidy;")
+            await conn.execute("CREATE TABLE user_memory_backup_full_tidy AS SELECT * FROM user_memory;")
+        # group rows by username: the same person under several ids
+        groups = {}
+        for row in rows:
+            groups.setdefault((row["username"] or "Unknown").strip().lower(), []).append(row)
+        tidied = []
+        folded_rows = 0
+        total_before = 0
+        total_after = 0
+        for key, grows in groups.items():
+            grows.sort(key=lambda r: len((r["memory"] or "").split(" | ")), reverse=True)
+            canonical = grows[0]
+            folded_rows += len(grows) - 1
+            seen = set()
+            kept = []
+            for row in grows:
+                for piece in (row["memory"] or "").split(" | "):
+                    total_before += 1
+                    piece = piece.strip()
+                    if len(piece) < 20:
+                        continue
+                    norm = re.sub(r"\s+", " ", piece.lower())
+                    if norm in seen:
+                        continue
+                    if _is_filler_turn(piece):
+                        continue
+                    seen.add(norm)
+                    kept.append(piece)
+            total_after += len(kept)
+            tidied.append((canonical["user_id"], canonical["username"], " | ".join(kept)))
+        async with DB_POOL.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("DELETE FROM user_memory;")
+                for user_id, username, memory in tidied:
+                    await conn.execute("INSERT INTO user_memory (user_id, username, memory) VALUES ($1, $2, $3);", user_id, username, memory)
+                await conn.execute("INSERT INTO luca_meta (key, value) VALUES ('memory_tidy', 'full-v1') ON CONFLICT(key) DO UPDATE SET value = 'full-v1';")
+                await conn.execute("DELETE FROM luca_meta WHERE key = 'episodes_format';")
+        # mirror the tidied memories back into the SQLite fallback file
+        try:
+            lite = sqlite3.connect(db_path)
+            lite.execute("DELETE FROM user_memory")
+            lite.executemany("INSERT INTO user_memory (user_id, username, memory) VALUES (?, ?, ?)", tidied)
+            lite.commit()
+            lite.close()
+        except Exception as e:
+            print(f"Memory tidy SQLite write-back error: {e}")
+        print(f"Memory tidy: {len(rows)} rows -> {len(tidied)} people ({folded_rows} duplicate-identity rows folded), {total_before} turns -> {total_after} turns kept. Backup saved as user_memory_backup_full_tidy.")
+        await _rebuild_episodes_clean()
+    except Exception as e:
+        print(f"Memory tidy error: {e}")
+
 async def init_pg_memory():
     global DB_POOL, _pg_ready
     if _pg_ready or not DATABASE_URL:
@@ -329,7 +415,7 @@ async def init_pg_memory():
         await _migrate_sqlite_to_pg()
         await _seed_episodes()
         if _voyage_client:
-            asyncio.create_task(_rebuild_episodes_clean())
+            asyncio.create_task(_tidy_memory_file())
         _pg_ready = True
         print("Postgres memory database connected (Railway) - Luca's memories live there now.")
     except Exception as e:
