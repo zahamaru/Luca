@@ -225,6 +225,94 @@ async def _seed_episodes():
     except Exception as e:
         print(f"Episode seeding error: {e}")
 
+async def _distill_chunk_to_memories(speaker, chunk):
+    """Rewrite one raw saved chat turn as clean, plain memory notes:
+    short complete sentences the way a person would actually remember
+    something, real names and facts kept, chat formatting, filler and
+    emoji spam dropped. Returns a list of memory strings, [] when the
+    excerpt holds nothing worth keeping, or None when the call failed."""
+    prompt = (
+        "You are tidying a young person's memory notebook. Below is one raw saved chat excerpt "
+        f"from conversations with {speaker}. Rewrite what is worth remembering as 1 to 3 short, "
+        "plain memory notes, each one a single complete sentence written the way someone would "
+        "remember it (for example: 'Marvin Vance joked with Luca about the night the studio lights went out.'). "
+        "Keep real names, facts, feelings and decisions. Drop greetings, filler, emoji spam, and "
+        "anything trivial. If nothing in the excerpt is worth remembering, reply with exactly: NOTHING. "
+        "Output only the memory notes, one per line, no numbering, no extra words.\n\n"
+        f"EXCERPT:\n{chunk[:6000]}"
+    )
+    try:
+        response = await asyncio.to_thread(
+            client.models.generate_content,
+            model="gemini-3.6-flash",
+            contents=prompt,
+        )
+        text = (response.text or "").strip()
+    except Exception as e:
+        print(f"Memory distill error: {e}")
+        return None
+    if not text or text.upper().startswith("NOTHING"):
+        return []
+    lines = [ln.strip(" -•\t") for ln in text.splitlines()]
+    return [ln for ln in lines if len(ln) >= 15]
+
+async def _rebuild_episodes_clean():
+    """Rebuild luca_episodes from user_memory as CLEAN memory notes
+    (Fire Phoenix, 2026-11-29: the raw chat turns sounded like a mess
+    when recalled). The per-person memories themselves are never
+    touched - episodes are derived data and can always be rebuilt.
+    Runs in the background; the old episodes stay live until the new
+    set is fully ready, then they swap in a single transaction. If too
+    many distillations fail, the old episodes are kept."""
+    try:
+        async with DB_POOL.acquire() as conn:
+            marker = await conn.fetchval("SELECT value FROM luca_meta WHERE key = 'episodes_format';")
+            if marker == "clean-v2":
+                return
+            rows = await conn.fetch("SELECT username, memory FROM user_memory;")
+        seen = {}
+        for row in rows:
+            for piece in (row["memory"] or "").split(" | "):
+                piece = piece.strip()
+                if len(piece) >= 20:
+                    key = re.sub(r"\s+", " ", piece.lower())[:300]
+                    if key not in seen:
+                        seen[key] = (row["username"] or "Unknown", piece)
+        chunks = list(seen.values())
+        print(f"Episode rebuild: distilling {len(chunks)} unique saved turns into clean memories...")
+        new_eps = []
+        failed = 0
+        for speaker, chunk in chunks:
+            notes = await _distill_chunk_to_memories(speaker, chunk)
+            if notes is None:
+                failed += 1
+                continue
+            for note in notes:
+                new_eps.append((speaker, note))
+        if failed > max(3, len(chunks) * 0.25):
+            print(f"Episode rebuild ABORTED: {failed} of {len(chunks)} distillations failed - keeping the old episodes.")
+            return
+        vectors = []
+        for i in range(0, len(new_eps), 50):
+            batch = new_eps[i:i + 50]
+            vecs = await _voyage_embed([c[1][:4000] for c in batch], "document")
+            if not vecs:
+                print("Episode rebuild ABORTED: Voyage embedding failed - keeping the old episodes.")
+                return
+            vectors.extend(vecs)
+        async with DB_POOL.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("DELETE FROM luca_episodes;")
+                for (speaker, content), vec in zip(new_eps, vectors):
+                    await conn.execute(
+                        "INSERT INTO luca_episodes (speaker, content, embedding) VALUES ($1, $2, CAST($3 AS vector));",
+                        speaker, content[:8000], _vector_str(vec),
+                    )
+                await conn.execute("INSERT INTO luca_meta (key, value) VALUES ('episodes_format', 'clean-v2') ON CONFLICT(key) DO UPDATE SET value = 'clean-v2';")
+        print(f"Episode rebuild: {len(new_eps)} clean memories now in luca_episodes ({failed} excerpts skipped).")
+    except Exception as e:
+        print(f"Episode rebuild error: {e}")
+
 async def init_pg_memory():
     global DB_POOL, _pg_ready
     if _pg_ready or not DATABASE_URL:
@@ -237,8 +325,11 @@ async def init_pg_memory():
             await conn.execute("CREATE TABLE IF NOT EXISTS user_memory (user_id TEXT PRIMARY KEY, username TEXT, memory TEXT);")
             await conn.execute("CREATE TABLE IF NOT EXISTS luca_conversation_log (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ DEFAULT now(), kind TEXT, scope TEXT, guild_id BIGINT, channel_id BIGINT, channel_name TEXT, user_id BIGINT, user_name TEXT, user_message TEXT, luca_reply TEXT, partner_id BIGINT);")
             await conn.execute("CREATE TABLE IF NOT EXISTS luca_episodes (id BIGSERIAL PRIMARY KEY, speaker TEXT, content TEXT, embedding vector(1024), created_at TIMESTAMPTZ DEFAULT now());")
+            await conn.execute("CREATE TABLE IF NOT EXISTS luca_meta (key TEXT PRIMARY KEY, value TEXT);")
         await _migrate_sqlite_to_pg()
         await _seed_episodes()
+        if _voyage_client:
+            asyncio.create_task(_rebuild_episodes_clean())
         _pg_ready = True
         print("Postgres memory database connected (Railway) - Luca's memories live there now.")
     except Exception as e:
