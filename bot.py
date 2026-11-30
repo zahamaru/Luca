@@ -178,8 +178,15 @@ async def _migrate_sqlite_to_pg():
             if pg_log == 0:
                 rows = src.execute("SELECT created_at, kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message, luca_reply, partner_id FROM luca_conversation_log").fetchall()
                 if rows:
-                    fixed = [((r[0] + "+00") if r[0] else None,) + tuple(r[1:]) for r in rows]
-                    await conn.executemany("INSERT INTO luca_conversation_log (created_at, kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message, luca_reply, partner_id) VALUES (CAST($1 AS timestamptz), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);", fixed)
+                    def _parse_ts(s):
+                        if not s:
+                            return None
+                        try:
+                            return datetime.fromisoformat(s).replace(tzinfo=ZoneInfo("UTC"))
+                        except Exception:
+                            return None
+                    fixed = [(_parse_ts(r[0]),) + tuple(r[1:]) for r in rows]
+                    await conn.executemany("INSERT INTO luca_conversation_log (created_at, kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message, luca_reply, partner_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);", fixed)
                     print(f"Memory migration: copied {len(rows)} conversation log rows from SQLite to Postgres.")
         src.close()
     except Exception as e:
