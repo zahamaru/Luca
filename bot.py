@@ -1184,6 +1184,27 @@ async def recallall(ctx):
     else:
         await ctx.send("🧠 Memory core is empty.")
 
+@bot.command(name="sparkit")
+async def sparkit(ctx, *, memory: str = None):
+    """Luca's own memory command (Fire Phoenix, 2026-11-29): ?sparkit
+    <memory> keeps a moment as a spark in his episode memory, with its
+    Voyage fingerprint, so he can recall it by meaning later. Admins
+    only, same set as ?video."""
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not memory:
+        await ctx.send("⚡ Tell me what to keep — `?sparkit <the memory>`")
+        return
+    if not DB_POOL:
+        await ctx.send("⚡ My memory core isn't lit yet — the database isn't connected.")
+        return
+    ok = await _save_episode(ctx.author.display_name, memory)
+    if ok:
+        await ctx.send("Kept. That one's staying with me. ⚡")
+        await log_activity(f"⚡ **{ctx.author.display_name}** sparked a memory into Luca's core · {_now_et()}\n{memory}")
+    else:
+        await ctx.send("⚡ That spark slipped through my fingers — Voyage isn't reachable right now.")
+
 @bot.command(name="stop")
 async def stop_luca(ctx):
     if ctx.guild and ctx.guild.id == MARVIN_SERVER_ID and ctx.channel.id not in MARVIN_ALLOWED_CHANNELS:
