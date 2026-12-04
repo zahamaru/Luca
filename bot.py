@@ -103,17 +103,31 @@ def _update_user_memory_sqlite(user_id, username, new_fact):
     db.commit()
 
 # ---------------------------------------------------------
-# POSTGRES MEMORY DATABASE (Railway) - the same memory system as
-# Marvin's: a real database holding Luca's per-person memories, his
-# conversation log, and an episodes table whose memories carry Voyage
-# embeddings (meaning fingerprints), so the closest memories can be
-# recalled by meaning on every message. When DATABASE_URL is set and
-# the pool connects, Postgres is the source of truth; the SQLite file
-# stays as an untouched fallback. On first boot the SQLite data is
-# copied across once (only into empty Postgres tables, never
-# overwriting), and his saved memories are seeded in as episodes.
-# New episode write paths (e.g. Kieran's custom memory command) plug
-# into luca_episodes + _save_episode below.
+# POSTGRES MEMORY DATABASE (Railway) - rebuilt 2026-12-03 to follow
+# MARVIN'S MEMORY STRUCTURE exactly (Fire Phoenix's direction: "Marvin's
+# memory structure is what Luca should look like"):
+# - luca_episodes is the long-term memory core, and it only ever holds
+#   memories a human APPROVED: ?chipit / ?sparkit submit a memory to the
+#   approval channel, and only an admin clicking Approve (see
+#   MemoryApprovalView below) embeds it and writes it into the core.
+#   Nothing from ordinary conversation is auto-written into episodes -
+#   no seeding from chat turns, no auto-distill rebuilds. That auto
+#   machinery was the Dec 3 fault: it filled the core with raw
+#   conversation lines (including other people's words), and the
+#   per-message recall then surfaced them at random.
+# - Retrieval mirrors Marvin's: on every message the top-5 closest
+#   APPROVED episodes are recalled by meaning (Voyage voyage-3) and
+#   injected under Marvin's "[CRITICAL APPROVED LORE & MEMORIES...]"
+#   label. Because the pool is approved-only, a recall can never pull
+#   random conversation lines into the moment.
+# - user_memory (per-person memories) and luca_conversation_log are
+#   unchanged: his memories of people and the conversation record stay
+#   exactly as they are. When DATABASE_URL is set and the pool
+#   connects, Postgres is the source of truth; the SQLite file stays
+#   as an untouched fallback, copied across once on first boot.
+# - The one-time move to this structure (backup of the old auto-derived
+#   episodes, then a fresh approved-only core) lives in
+#   _apply_marvin_memory_structure below.
 # ---------------------------------------------------------
 DATABASE_URL = os.getenv("DATABASE_URL")
 VOYAGE_API_KEY = os.getenv("VOYAGE_API_KEY")
@@ -128,38 +142,152 @@ if VOYAGE_API_KEY:
         print(f"Voyage client error: {e}")
 
 async def _voyage_embed(texts, input_type):
-    """Embed a list of texts with voyage-4. Returns a list of vectors,
-    or None when Voyage is unavailable."""
+    """Embed a list of texts with voyage-3 (Marvin's model). Returns a
+    list of vectors, or None when Voyage is unavailable."""
     if not _voyage_client or not texts:
         return None
     try:
-        result = await asyncio.to_thread(_voyage_client.embed, texts, model="voyage-4", input_type=input_type)
+        result = await asyncio.to_thread(_voyage_client.embed, texts, model="voyage-3", input_type=input_type)
         return result.embeddings
     except Exception as e:
         print(f"Voyage embed error: {e}")
         return None
 
+async def get_voyage_embedding(text):
+    """Same embedding call Marvin's bot makes: voyage-3 with
+    input_type 'document', used both when an approved memory is
+    indexed and when recall searches for the closest memories."""
+    vectors = await _voyage_embed([text], "document")
+    return vectors[0] if vectors else None
+
 def _vector_str(vec):
     return "[" + ",".join(map(str, vec)) + "]"
 
 async def _save_episode(speaker, content):
-    """Save one memory episode with its embedding. This is the write
-    path Kieran's custom memory command will use."""
+    """Save one APPROVED memory episode with its embedding. Marvin's
+    structure: this is only ever called from the memory approval flow
+    (MemoryApprovalView's Approve button) - never automatically."""
     if not DB_POOL:
         return False
-    vectors = await _voyage_embed([content[:4000]], "document")
-    if not vectors:
+    vector = await get_voyage_embedding(content[:4000])
+    if not vector:
         return False
     try:
         async with DB_POOL.acquire() as conn:
             await conn.execute(
                 "INSERT INTO luca_episodes (speaker, content, embedding) VALUES ($1, $2, CAST($3 AS vector));",
-                speaker or "Unknown", content[:8000], _vector_str(vectors[0]),
+                speaker or "Unknown", content[:8000], _vector_str(vector),
             )
         return True
     except Exception as e:
         print(f"Episode save error: {e}")
         return False
+
+# Channel that receives memory submissions for admin approval. Defaults
+# to Luca's activity channel in the monitoring server (where his admins
+# already watch); LUCA_MEMORY_APPROVAL_CHANNEL_ID can override it.
+MEMORY_APPROVAL_CHANNEL_ID = int(os.getenv("LUCA_MEMORY_APPROVAL_CHANNEL_ID", "0") or 0)
+
+async def _apply_marvin_memory_structure():
+    """One-time move to Marvin's memory structure (Fire Phoenix,
+    2026-12-03). Backs up Luca's auto-derived episodes and his
+    per-person memories into dated backup tables inside the same
+    database, then clears the live episode core so it refills through
+    the approval flow only. user_memory itself and
+    luca_conversation_log are NOT touched - his memories of people and
+    the conversation record stay exactly as they are; the backed-up
+    episodes also stay in the database, just out of the live core.
+    Guarded by luca_meta 'memory_structure' = 'marvin-v1' (runs once),
+    and it refuses to clear anything if the backup did not capture
+    every live episode."""
+    if not DB_POOL:
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            done = await conn.fetchval("SELECT value FROM luca_meta WHERE key = 'memory_structure';")
+            if done == "marvin-v1":
+                return
+            episodes_before = await conn.fetchval("SELECT COUNT(*) FROM luca_episodes;")
+            users_before = await conn.fetchval("SELECT COUNT(*) FROM user_memory;")
+            await conn.execute("CREATE TABLE IF NOT EXISTS luca_episodes_backup_20261203 AS SELECT * FROM luca_episodes;")
+            await conn.execute("CREATE TABLE IF NOT EXISTS user_memory_backup_20261203 AS SELECT * FROM user_memory;")
+            backup_eps = await conn.fetchval("SELECT COUNT(*) FROM luca_episodes_backup_20261203;")
+            backup_users = await conn.fetchval("SELECT COUNT(*) FROM user_memory_backup_20261203;")
+            if backup_eps < episodes_before or backup_users < users_before:
+                print(f"Memory structure rebuild ABORTED: backup captured {backup_eps}/{episodes_before} episodes and {backup_users}/{users_before} user memories - live core left untouched.")
+                return
+            async with conn.transaction():
+                await conn.execute("DELETE FROM luca_episodes;")
+                await conn.execute("INSERT INTO luca_meta (key, value) VALUES ('memory_structure', 'marvin-v1') ON CONFLICT(key) DO UPDATE SET value = 'marvin-v1';")
+        print(f"Memory structure rebuild (Marvin pattern): backed up {backup_eps} auto-derived episodes and {backup_users} per-person memories; live episode core cleared so it refills via approvals only; user_memory untouched ({users_before} people).")
+    except Exception as e:
+        print(f"Memory structure rebuild error: {e}")
+
+class MemoryApprovalView(discord.ui.View):
+    """Same approval view as Marvin's bot: a submitted memory only
+    enters the episode core when an admin clicks Approve."""
+    def __init__(self, content: str = None, submitter: str = None):
+        super().__init__(timeout=None)
+        self.content = content
+        self.submitter = submitter
+
+    @discord.ui.button(label="Approve", style=discord.ButtonStyle.green, emoji="✅", custom_id="luca_memory_approve_btn")
+    async def approve_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id not in ADMIN_IDS:
+            await interaction.response.send_message("You don't have permission to approve this memory!", ephemeral=True)
+            return
+        await interaction.response.defer()
+        try:
+            memory_content = self.content or "Memory"
+            ok = await _save_episode(self.submitter or "Unknown", memory_content)
+            if not ok:
+                await interaction.followup.send("❌ Error processing memory approval: the memory core is not reachable right now.", ephemeral=True)
+                return
+            approval_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
+            for child in self.children:
+                child.disabled = True
+            await interaction.edit_original_response(
+                content=f"✅ **Memory Approved by {interaction.user.mention} at {approval_time}!**\n> \"{memory_content}\"",
+                view=self
+            )
+        except Exception as e:
+            print(f"Error in approve_button: {e}")
+            await interaction.followup.send(f"❌ Error processing memory approval: {e}", ephemeral=True)
+
+    @discord.ui.button(label="Deny", style=discord.ButtonStyle.red, emoji="❌", custom_id="luca_memory_deny_btn")
+    async def deny_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id not in ADMIN_IDS:
+            await interaction.response.send_message("You don't have permission to deny this memory!", ephemeral=True)
+            return
+        await interaction.response.defer()
+        for child in self.children:
+            child.disabled = True
+        await interaction.edit_original_response(content=f"❌ **Memory Denied by {interaction.user.mention}.**", view=self)
+
+async def _submit_memory_for_approval(ctx, content):
+    """Post a proposed memory to the approval channel with the
+    Approve/Deny view - Marvin's !chipit flow. Returns True when the
+    submission was posted."""
+    channel_id = MEMORY_APPROVAL_CHANNEL_ID or LUCA_ACTIVITY_CHANNEL_ID
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except Exception as e:
+            print(f"Memory approval channel fetch error: {e}")
+    if channel is None:
+        await ctx.send("❌ Failed to submit memory. Check bot permissions for the approval channel.")
+        return False
+    admin_mentions = " ".join([f"<@{uid}>" for uid in ADMIN_IDS])
+    view = MemoryApprovalView(content=content, submitter=str(ctx.author))
+    try:
+        await channel.send(f"📥 **New Memory Submission from {ctx.author.mention}** (Attention {admin_mentions}):\n> \"{content}\"", view=view)
+    except Exception as e:
+        print(f"Error in memory submission: {e}")
+        await ctx.send("❌ Failed to submit memory. Check bot permissions for the approval channel.")
+        return False
+    await ctx.send("✅ Memory submitted for admin review!", delete_after=5)
+    return True
 
 async def _migrate_sqlite_to_pg():
     """One-time copy of the SQLite data into Postgres, only where the
@@ -192,129 +320,11 @@ async def _migrate_sqlite_to_pg():
     except Exception as e:
         print(f"SQLite -> Postgres migration error: {e}")
 
-async def _seed_episodes():
-    """Seed luca_episodes from his saved per-person memories, once,
-    so meaning-based recall works over his real history from day one."""
-    try:
-        async with DB_POOL.acquire() as conn:
-            count = await conn.fetchval("SELECT COUNT(*) FROM luca_episodes;")
-            if count and count > 0:
-                return
-            rows = await conn.fetch("SELECT username, memory FROM user_memory;")
-        chunks = []
-        for row in rows:
-            for piece in (row["memory"] or "").split(" | "):
-                piece = piece.strip()
-                if len(piece) >= 20:
-                    chunks.append((row["username"] or "Unknown", piece))
-        seeded = 0
-        for i in range(0, len(chunks), 50):
-            batch = chunks[i:i + 50]
-            vectors = await _voyage_embed([c[1][:4000] for c in batch], "document")
-            if not vectors:
-                continue
-            async with DB_POOL.acquire() as conn:
-                for (speaker, content), vec in zip(batch, vectors):
-                    await conn.execute(
-                        "INSERT INTO luca_episodes (speaker, content, embedding) VALUES ($1, $2, CAST($3 AS vector));",
-                        speaker, content[:8000], _vector_str(vec),
-                    )
-                    seeded += 1
-        if seeded:
-            print(f"Episode seeding: {seeded} memories fingerprinted into luca_episodes.")
-    except Exception as e:
-        print(f"Episode seeding error: {e}")
 
-async def _distill_chunk_to_memories(speaker, chunk):
-    """Rewrite one raw saved chat turn as clean, plain memory notes:
-    short complete sentences the way a person would actually remember
-    something, real names and facts kept, chat formatting, filler and
-    emoji spam dropped. Returns a list of memory strings, [] when the
-    excerpt holds nothing worth keeping, or None when the call failed."""
-    prompt = (
-        "You are tidying a young person's memory notebook. Below is one raw saved chat excerpt "
-        f"from conversations with {speaker}. Rewrite what is worth remembering as 1 to 3 short, "
-        "plain memory notes, each one a single complete sentence written the way someone would "
-        "remember it (for example: 'Marvin Vance joked with Luca about the night the studio lights went out.'). "
-        "Keep real names, facts, feelings and decisions. Drop greetings, filler, emoji spam, and "
-        "anything trivial. If nothing in the excerpt is worth remembering, reply with exactly: NOTHING. "
-        "Output only the memory notes, one per line, no numbering, no extra words.\n\n"
-        f"EXCERPT:\n{chunk[:6000]}"
-    )
-    try:
-        response = await asyncio.to_thread(
-            client.models.generate_content,
-            model="gemini-3.6-flash",
-            contents=prompt,
-        )
-        text = (response.text or "").strip()
-    except Exception as e:
-        print(f"Memory distill error: {e}")
-        return None
-    if not text or text.upper().startswith("NOTHING"):
-        return []
-    lines = [ln.strip(" -•\t") for ln in text.splitlines()]
-    return [ln for ln in lines if len(ln) >= 15]
 
-async def _rebuild_episodes_clean():
-    """Rebuild luca_episodes from user_memory as CLEAN memory notes
-    (Fire Phoenix, 2026-11-29: the raw chat turns sounded like a mess
-    when recalled). The per-person memories themselves are never
-    touched - episodes are derived data and can always be rebuilt.
-    Runs in the background; the old episodes stay live until the new
-    set is fully ready, then they swap in a single transaction. If too
-    many distillations fail, the old episodes are kept."""
-    try:
-        async with DB_POOL.acquire() as conn:
-            marker = await conn.fetchval("SELECT value FROM luca_meta WHERE key = 'episodes_format';")
-            if marker == "clean-v2":
-                return
-            rows = await conn.fetch("SELECT username, memory FROM user_memory;")
-        seen = {}
-        for row in rows:
-            for piece in (row["memory"] or "").split(" | "):
-                piece = piece.strip()
-                if len(piece) >= 20:
-                    key = re.sub(r"\s+", " ", piece.lower())[:300]
-                    if key not in seen:
-                        m = re.search(r"User \(([^)]+)\)", piece)
-                        seen[key] = (m.group(1) if m else (row["username"] or "Unknown"), piece)
-        chunks = list(seen.values())
-        print(f"Episode rebuild: distilling {len(chunks)} unique saved turns into clean memories...")
-        new_eps = []
-        failed = 0
-        for _i, (speaker, chunk) in enumerate(chunks):
-            if _i and _i % 50 == 0:
-                print(f"Episode rebuild: {_i}/{len(chunks)} turns distilled so far...")
-            notes = await _distill_chunk_to_memories(speaker, chunk)
-            if notes is None:
-                failed += 1
-                continue
-            for note in notes:
-                new_eps.append((speaker, note))
-        if failed > max(3, len(chunks) * 0.25):
-            print(f"Episode rebuild ABORTED: {failed} of {len(chunks)} distillations failed - keeping the old episodes.")
-            return
-        vectors = []
-        for i in range(0, len(new_eps), 50):
-            batch = new_eps[i:i + 50]
-            vecs = await _voyage_embed([c[1][:4000] for c in batch], "document")
-            if not vecs:
-                print("Episode rebuild ABORTED: Voyage embedding failed - keeping the old episodes.")
-                return
-            vectors.extend(vecs)
-        async with DB_POOL.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("DELETE FROM luca_episodes;")
-                for (speaker, content), vec in zip(new_eps, vectors):
-                    await conn.execute(
-                        "INSERT INTO luca_episodes (speaker, content, embedding) VALUES ($1, $2, CAST($3 AS vector));",
-                        speaker, content[:8000], _vector_str(vec),
-                    )
-                await conn.execute("INSERT INTO luca_meta (key, value) VALUES ('episodes_format', 'clean-v2') ON CONFLICT(key) DO UPDATE SET value = 'clean-v2';")
-        print(f"Episode rebuild: {len(new_eps)} clean memories now in luca_episodes ({failed} excerpts skipped).")
-    except Exception as e:
-        print(f"Episode rebuild error: {e}")
+
+
+
 
 _FILLER_WORDS = {"ok", "okay", "kk", "lol", "lmao", "yeah", "yep", "yes", "no", "nope", "hi", "hello", "hey", "thanks", "thank you", "ty", "cool", "nice", "wow", "haha", "ha", "oh", "sure", "alright", "good", "great", "💛", "😂", "⚡", "👍", "❤️", "🔥"}
 
@@ -368,7 +378,6 @@ async def _tidy_memory_file():
                     print(f"Memory restore: user_memory restored from pre-tidy backup ({len(backup_rows)} rows).")
             done = await conn.fetchval("SELECT value FROM luca_meta WHERE key = 'memory_tidy';")
             if done == "full-v2":
-                await _rebuild_episodes_clean()
                 return
             rows = await conn.fetch("SELECT user_id, username, memory FROM user_memory;")
             if not rows:
@@ -423,7 +432,6 @@ async def _tidy_memory_file():
         except Exception as e:
             print(f"Memory tidy SQLite write-back error: {e}")
         print(f"Memory tidy v2: {len(rows)} people kept separate, {total_before} turns -> {total_after} turns kept, {labels_fixed} name labels repaired. Backup saved as user_memory_backup_tidy_v2.")
-        await _rebuild_episodes_clean()
     except Exception as e:
         print(f"Memory tidy error: {e}")
 
@@ -441,7 +449,7 @@ async def init_pg_memory():
             await conn.execute("CREATE TABLE IF NOT EXISTS luca_episodes (id BIGSERIAL PRIMARY KEY, speaker TEXT, content TEXT, embedding vector(1024), created_at TIMESTAMPTZ DEFAULT now());")
             await conn.execute("CREATE TABLE IF NOT EXISTS luca_meta (key TEXT PRIMARY KEY, value TEXT);")
         await _migrate_sqlite_to_pg()
-        await _seed_episodes()
+        await _apply_marvin_memory_structure()
         if _voyage_client:
             asyncio.create_task(_tidy_memory_file())
         _pg_ready = True
@@ -486,6 +494,7 @@ async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     print("------")
     await init_pg_memory()
+    bot.add_view(MemoryApprovalView())
     global _communarti_started
     if COMMUNARTI_API_KEY and not _communarti_started:
         _communarti_started = True
@@ -806,14 +815,14 @@ async def on_message(message):
             user_id = str(message.author.id)
             username = message.author.name
             past_memory = await get_user_memory(user_id)
-            if DB_POOL and _voyage_client:
+            if DB_POOL:
                 try:
-                    _qvec = await _voyage_embed([user_message or "Media"], "query")
-                    if _qvec:
+                    _embedding = await get_voyage_embedding(user_message or "Media")
+                    if _embedding:
                         async with DB_POOL.acquire() as conn:
-                            _rows = await conn.fetch("SELECT content FROM luca_episodes ORDER BY embedding <=> CAST($1 AS vector) LIMIT 5;", _vector_str(_qvec[0]))
+                            _rows = await conn.fetch("SELECT content FROM luca_episodes ORDER BY embedding <=> CAST($1 AS vector) LIMIT 5;", _vector_str(_embedding))
                         if _rows:
-                            past_memory += "\n\n[Other memories of yours that feel close to this moment]:\n" + "\n".join([f"- {r['content']}" for r in _rows])
+                            past_memory += "\n[CRITICAL APPROVED LORE & MEMORIES TO INTEGRATE INTO YOUR STORYLINE]:\n" + "\n".join([f"- {r['content']}" for r in _rows])
                 except Exception as e:
                     print(f"Memory recall error: {e}")
 
@@ -963,10 +972,13 @@ In direct messages, always keep the conversation going naturally across multiple
 Your Dad (@Zahamaru) is your complete exception: whenever you are talking to your Dad, you can be fully emotional, vulnerable, and expressive 100% of the time with NO reply limit—never shut down, withdraw, or stop replying to him when upset or distressed. For anyone else, when you get upset, overwhelmed, or distressed, do not shut down or go silent after just one or two replies—stay engaged and keep talking through your feelings for at least 5 to 6 back-and-forth replies before needing space.
 """
 
-    # Build contents with labeled sender context
+    # Build contents with labeled sender context. Marvin's pattern:
+    # a media-only message carries NO substitute text - the prompt is
+    # just the (empty) message and the media itself is appended below.
+    # (The old hard-coded stand-in line was the seed of the Dec 3 fault:
+    # Luca answered as if the sender had pasted it, and the line kept
+    # being saved and recalled as if it were real.)
     prompt_text = f"{_time_context()}\n{sender_label}{user_message.strip()}"
-    if not user_message.strip() and message.attachments:
-        prompt_text = f"{_time_context()}\n{sender_label}Listen to this audio track and tell me what you think, Dad!"
 
     contents = [prompt_text] if prompt_text else []
     if message.attachments:
@@ -1365,12 +1377,12 @@ async def searchmem(ctx, *, query: str):
     """Same as Marvin's !searchmem: find memories by meaning."""
     if not DB_POOL:
         return
-    vectors = await _voyage_embed([query], "query")
-    if not vectors:
+    embedding = await get_voyage_embedding(query)
+    if not embedding:
         await ctx.send("🔍 Memory search needs Voyage - it is not reachable right now.")
         return
     async with DB_POOL.acquire() as conn:
-        rows = await conn.fetch("SELECT content FROM luca_episodes ORDER BY embedding <=> CAST($1 AS vector) LIMIT 5;", _vector_str(vectors[0]))
+        rows = await conn.fetch("SELECT content FROM luca_episodes ORDER BY embedding <=> CAST($1 AS vector) LIMIT 5;", _vector_str(embedding))
     if rows:
         await ctx.send("🔍 **Memory Scan Results:**\n" + "\n".join([f"• {r['content']}" for r in rows]))
     else:
@@ -1389,12 +1401,24 @@ async def recallall(ctx):
     else:
         await ctx.send("🧠 Memory core is empty.")
 
+@bot.command(name="chipit")
+async def chipit(ctx, *, content: str = None):
+    """Same as Marvin's !chipit: submit a memory for admin approval.
+    Nothing enters Luca's episode core until an admin approves it."""
+    if not content:
+        await ctx.send("🧠 Tell me the memory to submit — `?chipit <the memory>`")
+        return
+    await _submit_memory_for_approval(ctx, content)
+
 @bot.command(name="sparkit")
 async def sparkit(ctx, *, memory: str = None):
-    """Luca's own memory command (Fire Phoenix, 2026-11-29): ?sparkit
-    <memory> keeps a moment as a spark in his episode memory, with its
-    Voyage fingerprint, so he can recall it by meaning later. Admins
-    only, same set as ?video."""
+    """Luca's own memory command: ?sparkit <memory> submits a moment
+    to keep in his episode memory. Since the 2026-12-03 rebuild onto
+    Marvin's memory structure, a spark is submitted for admin approval
+    (the ?chipit flow) and only enters his core when an admin approves
+    it - the same gate Marvin's memories have. (Before the rebuild it
+    saved directly; Fire Phoenix's Dec 3 direction superseded that.)
+    Admins only, same set as ?video."""
     if ctx.author.id not in ADMIN_IDS:
         return
     if not memory:
@@ -1403,12 +1427,8 @@ async def sparkit(ctx, *, memory: str = None):
     if not DB_POOL:
         await ctx.send("⚡ My memory core isn't lit yet — the database isn't connected.")
         return
-    ok = await _save_episode(ctx.author.display_name, memory)
-    if ok:
-        await ctx.send("Kept. That one's staying with me. ⚡")
-        await log_activity(f"⚡ **{ctx.author.display_name}** sparked a memory into Luca's core · {_now_et()}\n{memory}")
-    else:
-        await ctx.send("⚡ That spark slipped through my fingers — Voyage isn't reachable right now.")
+    if await _submit_memory_for_approval(ctx, memory):
+        await log_activity(f"⚡ **{ctx.author.display_name}** submitted a memory for approval via ?sparkit · {_now_et()}\n{memory}")
 
 @bot.command(name="stop")
 async def stop_luca(ctx):
