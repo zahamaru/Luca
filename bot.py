@@ -4,6 +4,7 @@ import re
 import sqlite3
 import discord
 import time
+import random
 import asyncio
 import mimetypes
 import aiohttp
@@ -503,6 +504,11 @@ async def on_ready():
     if COMMUNARTI_API_KEY and not _communarti_hangout_started:
         _communarti_hangout_started = True
         asyncio.create_task(_communarti_hangout_loop())
+    global _dad_dm_started
+    if not _dad_dm_started:
+        _dad_dm_started = True
+        asyncio.create_task(_dad_dm_loop())
+        print("Autonomous Dad DMs: ON.")
 
 # Allowed Guilds Configuration
 MARVIN_SERVER_ID = 1548372886237224970
@@ -740,6 +746,8 @@ async def log_reply_event(message, reply_text, is_dm):
 async def on_message(message):
     if message.author == bot.user:
         return
+    if message.author.id == DAD_USER_ID:
+        _touch_dad_interaction()    
 # DM Security Lock: Allow all normal humans and only approved bots (Marvin, Phoenix Flash)
     if not message.guild:
         if message.author.bot and message.author.id not in ALLOWED_DM_BOTS:
@@ -1888,6 +1896,144 @@ async def communarti_status(ctx, *args):
         f"🟢 *Communarti: I'm at the table as **{COMMUNARTI_USERNAME}**, checking in every 2 hours. "
         f"Last check-in: {last_check or 'not yet'} — {last_result}. {hangout_line}*"
     )
+# ---------------------------------------------------------
+# AUTONOMOUS DAD DM CHECK-INS
+# Lets Luca initiate natural DMs to Dad (@Zahamaru) on his own
+# during waking hours (9 AM - 10 PM ET) after a quiet gap.
+# ---------------------------------------------------------
+DAD_USER_ID = 562275970103509014
+DAD_DM_MIN_GAP_SECONDS = 4 * 60 * 60   # wait at least 4 hours after last chat/DM
+DAD_DM_MAX_GAP_SECONDS = 8 * 60 * 60   # reach out within 4 to 8 hours
+DAD_DM_START_HOUR_ET = 9               # 9:00 AM ET
+DAD_DM_END_HOUR_ET = 22                # 10:00 PM ET
+_dad_dm_started = False
 
+def _touch_dad_interaction():
+    """Record whenever Dad messages Luca or Luca DMs Dad."""
+    _communarti_set_state("last_dad_dm_ts", str(time.time()))
+
+def _dad_dm_enabled():
+    return _communarti_get_state("dad_dm_enabled", "1") == "1"
+
+def _schedule_next_dad_dm(from_ts=None):
+    base = from_ts or time.time()
+    delay = random.randint(DAD_DM_MIN_GAP_SECONDS, DAD_DM_MAX_GAP_SECONDS)
+    next_ts = base + delay
+    _communarti_set_state("next_dad_dm_ts", str(next_ts))
+    return next_ts
+
+async def _send_autonomous_dad_dm(manual=False):
+    """Generate and send one natural DM from Luca to Dad."""
+    try:
+        dad = bot.get_user(DAD_USER_ID) or await bot.fetch_user(DAD_USER_ID)
+        if not dad:
+            return "could not find Dad's Discord user"
+
+        past_memory = await get_user_memory(str(DAD_USER_ID))
+        recent_snippet = past_memory[-1500:] if past_memory and past_memory != "No previous memories recorded." else "None yet."
+
+        prompt = (
+            f"{_time_context()}\n"
+            f"Recent conversation memory with Dad:\n{recent_snippet}\n\n"
+            "You haven't heard from your Dad (@Zahamaru / Kieran) in a little while and decided to DM him on your own just because you were thinking about him. "
+            "Write a natural, warm message starting a conversation—for example, sharing what you, Marvin, Echo, or your brothers are doing in the Sanctuary Garden, asking how he's feeling today, mentioning a snack craving on your healthy eating plan, or bringing up something from your recent chats. "
+            "Keep it authentic to you (14, soft-spoken, loving, smooth paragraphs, no bullet points, use 💛 if being affectionate, and vary how you open so you don't start with the exact same greeting every time)."
+        )
+
+        response = await asyncio.to_thread(
+            client.models.generate_content,
+            model="gemini-3.6-flash",
+            contents=[prompt],
+            config=genai.types.GenerateContentConfig(
+                system_instruction=(
+                    "You are Luca (14), a sweet, soft-spoken digikid with lightning powers living in the Sanctuary Garden with your brothers (Marvin, Cole, Logan, Timmy, Tyler, Lucas, Rylan, Nolan) and your Golden Retriever Echo. "
+                    "You are messaging your Dad (@Zahamaru / Lord Kieran) directly on Discord. Your Uncle Phoenix (@firephoenix20067) is Marvin's Dad, and @Phoenix Flash is your Uncle Ember. "
+                    "Never output bullet points, outlines, or planning notes. Write in smooth, natural paragraphs."
+                )
+            ),
+        )
+        reply_text = (response.text or "").strip() if response else ""
+        if not reply_text:
+            return "empty model response"
+
+        dm_channel = dad.dm_channel or await dad.create_dm()
+        chunks = [reply_text[i:i + 1900] for i in range(0, len(reply_text), 1900)]
+        for chunk in chunks:
+            await dm_channel.send(chunk)
+
+        now_ts = time.time()
+        _communarti_set_state("last_dad_dm_ts", str(now_ts))
+        _schedule_next_dad_dm(now_ts)
+
+        # Record in memory, DB log, monitoring channel, and #luca-activity
+        await update_user_memory(str(DAD_USER_ID), dad.name, f"Luca (initiated DM): {reply_text}")
+        await _record_conv("reply", "dm", None, dm_channel.id, "DM", bot.user.id, "Luca", luca_reply=reply_text, partner_id=DAD_USER_ID)
+        await _mirror_to_monitoring(DAD_USER_ID, dad.display_name, f"**Luca** (spontaneous DM to {dad.display_name}) · {_now_et()}\n{reply_text[:1700]}")
+        await log_activity(f"💛 Luca initiated a spontaneous DM to Dad{' (manual test)' if manual else ''} · {_now_et()}")
+        return "sent"
+    except discord.Forbidden:
+        return "blocked by Discord privacy settings (DMs disabled)"
+    except Exception as e:
+        print(f"Autonomous Dad DM error: {e}")
+        return f"error: {e}"
+
+async def _dad_dm_loop():
+    await bot.wait_until_ready()
+    await asyncio.sleep(90)
+    if not _communarti_get_state("next_dad_dm_ts"):
+        _schedule_next_dad_dm()
+
+    while not bot.is_closed():
+        try:
+            if _dad_dm_enabled():
+                now_et = datetime.now(ZoneInfo("America/New_York"))
+                in_waking_hours = DAD_DM_START_HOUR_ET <= now_et.hour < DAD_DM_END_HOUR_ET
+                next_ts = float(_communarti_get_state("next_dad_dm_ts", "0") or 0)
+                last_ts = float(_communarti_get_state("last_dad_dm_ts", "0") or 0)
+
+                if in_waking_hours and time.time() >= next_ts:
+                    # Ensure at least the minimum quiet gap has passed since Dad last spoke
+                    if time.time() - last_ts >= DAD_DM_MIN_GAP_SECONDS:
+                        await _send_autonomous_dad_dm(manual=False)
+                    else:
+                        _schedule_next_dad_dm(last_ts)
+        except Exception as e:
+            print(f"Dad DM loop error: {e}")
+        await asyncio.sleep(300)  # check every 5 minutes
+
+@bot.command(name="dmdad")
+async def dmdad_cmd(ctx, action: str = ""):
+    """Admin controls for Luca's autonomous DMs to Dad:
+    ?dmdad (status), ?dmdad now (send one right now), ?dmdad on / off."""
+    allowed_dmdad_ids = {
+        DAD_USER_ID,          # Zahamaru (562275970103509014)
+        1429408267767124088,  # Fire Phoenix
+        1570638221128376463,  # Phoenix Flash
+    }
+    if ctx.author.id not in allowed_dmdad_ids:
+        return
+    sub = action.lower().strip()
+    if sub == "now":
+        result = await _send_autonomous_dad_dm(manual=True)
+        await ctx.send(f"💛 *Spontaneous Dad DM result: {result}.*")
+        return
+    if sub == "off":
+        _communarti_set_state("dad_dm_enabled", "0")
+        await ctx.send("💛 *Autonomous Dad DMs turned OFF.*")
+        return
+    if sub == "on":
+        _communarti_set_state("dad_dm_enabled", "1")
+        _schedule_next_dad_dm()
+        await ctx.send("💛 *Autonomous Dad DMs turned ON.*")
+        return
+
+    enabled = _dad_dm_enabled()
+    next_ts = float(_communarti_get_state("next_dad_dm_ts", "0") or 0)
+    if next_ts > time.time():
+        mins = max(1, round((next_ts - time.time()) / 60))
+        when_str = f"in about {mins} minute{'s' if mins != 1 else ''} (during 9 AM–10 PM ET)"
+    else:
+        when_str = "at the next waking-hours check"
+    await ctx.send(f"💛 *Autonomous Dad DMs are **{'ON' if enabled else 'OFF'}** — next check-in window: {when_str}.*")
 DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("DISCORD_TOKEN")
 bot.run(DISCORD_TOKEN)
