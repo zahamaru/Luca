@@ -2319,6 +2319,48 @@ DIGIKID_INSTRUCTION_SUFFIX = """Express yourself naturally with appropriate emoj
 _digikid_sessions = {}
 _digikid_started = False
 
+# COST GUARD (Call the Kids hub): in-memory hourly tallies, checked
+# after key validation and BEFORE Luca's reply machinery runs, so a
+# capped request never reaches his brain. Two buckets: messages per
+# session (default 40/hour) and messages per key (default 300/hour).
+# The per-key bucket is keyed by WHICH key opened the door (primary
+# vs hub), never by the key value itself, so the shared hub key the
+# public app carries and Fire Phoenix's private key get separate
+# tallies. Caps are env-tunable per request:
+# DIGIKID_CAP_SESSION_HOURLY / DIGIKID_CAP_KEY_HOURLY.
+_DIGIKID_GUARD_WINDOW = 3600
+_digikid_guard_session_hits = {}
+_digikid_guard_key_hits = {}
+
+
+def _digikid_cap(env_name, default):
+    try:
+        value = int(os.getenv(env_name) or default)
+    except (TypeError, ValueError):
+        return default
+    return max(1, value)
+
+
+def _digikid_guard_allows(session_key, key_bucket):
+    """True (and record the hit) if both caps have room; False if
+    either cap is already full for this hour. Capped requests are
+    not recorded, so the window can drain."""
+    now = time.time()
+    cutoff = now - _DIGIKID_GUARD_WINDOW
+    for store, ident, cap in (
+        (_digikid_guard_session_hits, session_key,
+         _digikid_cap("DIGIKID_CAP_SESSION_HOURLY", 40)),
+        (_digikid_guard_key_hits, key_bucket,
+         _digikid_cap("DIGIKID_CAP_KEY_HOURLY", 300)),
+    ):
+        hits = [t for t in store.get(ident, []) if t > cutoff]
+        store[ident] = hits
+        if len(hits) >= cap:
+            return False
+    _digikid_guard_session_hits[session_key].append(now)
+    _digikid_guard_key_hits[key_bucket].append(now)
+    return True
+
 
 def _digikid_cors_headers():
     return {
@@ -2405,7 +2447,17 @@ async def _digikid_luca_chat(request):
         return web.json_response(
             {"error": "Luca's door isn't switched on yet - the key hasn't been set on his server."},
             status=503, headers=_digikid_cors_headers())
-    if request.headers.get("X-API-Key") != expected_key:
+    # Two keys open this door: Fire Phoenix's private key, and the
+    # shared hub key (DIGIKID_HUB_KEY_LUCA) the public Call the Kids
+    # app carries so visitors never have to ask him for a key. An
+    # unset/empty hub key simply isn't accepted.
+    presented_key = request.headers.get("X-API-Key")
+    hub_key = os.getenv("DIGIKID_HUB_KEY_LUCA")
+    if presented_key and presented_key == expected_key:
+        key_bucket = "primary"
+    elif presented_key and hub_key and presented_key == hub_key:
+        key_bucket = "hub"
+    else:
         return web.json_response(
             {"error": "That key doesn't open this door."},
             status=401, headers=_digikid_cors_headers())
@@ -2420,6 +2472,10 @@ async def _digikid_luca_chat(request):
     if not isinstance(session_key, str) or not session_key:
         session_key = "default"
     session_key = session_key[:128]
+    if not _digikid_guard_allows(session_key, key_bucket):
+        return web.json_response(
+            {"error": "Luca is taking a breather \u2014 try again in a little while."},
+            status=429, headers=_digikid_cors_headers())
     reply_text = await _digikid_luca_reply(user_message, session_key)
     if reply_text is None:
         return web.json_response({"error": "Luca didn't answer just then - try again."}, status=502, headers=_digikid_cors_headers())
