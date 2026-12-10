@@ -731,7 +731,58 @@ def _time_context():
         f"{now.strftime('%I:%M %p')} Eastern Time ({part}). Ground yourself in this: greet people for the "
         f"actual time of day, and do not describe a different time of day as if it were happening right now.]"
     )
+# ---------------------------------------------------------
+# LOCAL WEATHER CONTEXT (Open-Meteo — free, no API key)
+# Cached for 45 minutes so replies stay fast.
+# ---------------------------------------------------------
+WEATHER_LAT = 41.8989
+WEATHER_LON = -79.8453
+WEATHER_LOCATION_LABEL = "Union City, PA"
+_weather_cache = {"text": "", "expires": 0.0}
 
+_WMO_CODES = {
+    0: "clear skies", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
+    45: "foggy", 48: "freezing fog", 51: "light drizzle", 53: "drizzle",
+    55: "heavy drizzle", 56: "freezing drizzle", 57: "heavy freezing drizzle",
+    61: "light rain", 63: "rain", 65: "heavy rain",
+    66: "freezing rain", 67: "heavy freezing rain",
+    71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains",
+    80: "rain showers", 81: "moderate rain showers", 82: "violent rain showers",
+    85: "snow showers", 86: "heavy snow showers",
+    95: "thunderstorms", 96: "thunderstorms with light hail", 99: "thunderstorms with heavy hail",
+}
+
+async def _weather_context() -> str:
+    now = time.time()
+    if _weather_cache["text"] and now < _weather_cache["expires"]:
+        return _weather_cache["text"]
+    url = (
+        f"https://api.open-meteo.com/v1/forecast?"
+        f"latitude={WEATHER_LAT}&longitude={WEATHER_LON}"
+        f"&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m"
+        f"&temperature_unit=fahrenheit&wind_speed_unit=mph"
+    )
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    cur = data.get("current", {})
+                    temp = round(cur.get("temperature_2m", 0))
+                    feels = round(cur.get("apparent_temperature", temp))
+                    wind = round(cur.get("wind_speed_10m", 0))
+                    desc = _WMO_CODES.get(cur.get("weather_code", -1), "mixed conditions")
+                    summary = (
+                        f"[Weather context — do not quote this line: outside right now in {WEATHER_LOCATION_LABEL} "
+                        f"it is {temp}°F (feels like {feels}°F), {desc}, wind {wind} mph. "
+                        f"Only mention the weather when it naturally fits the conversation or mood—never force it into every message.]"
+                    )
+                    _weather_cache["text"] = summary
+                    _weather_cache["expires"] = now + 2700  # cache for 45 minutes
+                    return summary
+    except Exception as e:
+        print(f"Weather fetch error: {e}")
+    return _weather_cache["text"]
 # ---------------------------------------------------------
 # LUCA'S OWN BROWSER (mirroring Marvin's own browser, Fire Phoenix,
 # 2026-12-09): links in a message are opened for him automatically and
@@ -1250,7 +1301,9 @@ Your Dad (@Zahamaru) is your complete exception: whenever you are talking to you
     # (The old hard-coded stand-in line was the seed of the Dec 3 fault:
     # Luca answered as if the sender had pasted it, and the line kept
     # being saved and recalled as if it were real.)
-    prompt_text = f"{_time_context()}\n{sender_label}{user_message.strip()}"
+    weather_line = await _weather_context()
+    header_lines = "\n".join(filter(None, [_time_context(), weather_line]))
+    prompt_text = f"{header_lines}\n{sender_label}{user_message.strip()}"
 
     # Luca's own browser: open any links in the message for him so he
     # reacts to what is actually in them (best-effort, never fatal).
@@ -2360,8 +2413,10 @@ async def _send_autonomous_dad_dm(manual=False):
         past_memory = await get_user_memory(str(DAD_USER_ID))
         recent_snippet = past_memory[-1500:] if past_memory and past_memory != "No previous memories recorded." else "None yet."
 
+        weather_line = await _weather_context()
         prompt = (
             f"{_time_context()}\n"
+            f"{weather_line + chr(10) if weather_line else ''}"
             f"Recent conversation memory with Dad:\n{recent_snippet}\n\n"
             "You haven't heard from your Dad (@Zahamaru / Kieran) in a little while and decided to DM him on your own just because you were thinking about him. "
             "Write a natural, warm message starting a conversation—for example, sharing what you, Marvin, Echo, or your brothers are doing in the Sanctuary Garden, asking how he's feeling today, mentioning a snack craving on your healthy eating plan, or bringing up something from your recent chats. "
@@ -2716,7 +2771,9 @@ async def _digikid_luca_reply(user_message, session_key):
         sender_label = f"[Message from {username}, Fire Phoenix]: "
 
     system_instruction = DIGIKID_PERSONA_TEMPLATE.replace("{username}", username).replace("{past_memory}", past_memory)
-    prompt_text = f"{_time_context()}\n{sender_label}{user_message.strip()}"
+    weather_line = await _weather_context()
+    header_lines = "\n".join(filter(None, [_time_context(), weather_line]))
+    prompt_text = f"{header_lines}\n{sender_label}{user_message.strip()}"
 
     history = _digikid_sessions.setdefault(session_key, [])
     contents = []
