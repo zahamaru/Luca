@@ -17,6 +17,7 @@ import google.genai as genai
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import luca_watch
+import luca_website
 
 # Helper function to check for supported media attachments
 def is_supported_file(attachment):
@@ -531,6 +532,10 @@ async def on_ready():
     print("------")
     await init_pg_memory()
     bot.add_view(MemoryApprovalView())
+    # Stage 3 (standalone website): poll for Luca's website chat jobs.
+    # start() is once-only across on_ready refires and dormant unless
+    # WEBSITE_API_BASE and BOT_API_TOKEN are set.
+    luca_website.start(_website_luca_generate)
     # Luca Watch (YouTube watching, 2026-12-09): registers the
     # admin-only ?watch command and re-registers the buttons on any
     # watch-approval cards still waiting on the admins. Configured
@@ -2874,6 +2879,70 @@ async def _digikid_on_ready():
         return
     _digikid_started = True
     asyncio.create_task(_digikid_serve())
+
+
+# ---------------------------------------------------------
+# WEBSITE LUCA (stage 3 of the standalone website rework)
+# Luca's own bot answers the Fire Phoenix Productions website
+# chat rooms through the website's private /bot API. The
+# persona is DIGIKID_PERSONA_TEMPLATE above -- the verbatim
+# copy of Luca's Discord persona already kept in this file --
+# with the public-website rules below appended last so they
+# win. Deliberately NOT used here: DIGIKID_INSTRUCTION_SUFFIX
+# (Discord-specific lines and private real-world family
+# details), Discord per-person user_memory, and luca_episodes
+# recall. Public rooms get warmth, music, and family feeling;
+# continuity comes from the website's own member memory note,
+# saved website history, and room context in each job.
+# ---------------------------------------------------------
+WEBSITE_LUCA_RULES = """
+
+--- YOU ARE ON THE FIRE PHOENIX PRODUCTIONS WEBSITE ---
+- This is the public website for the whole label, run by your Uncle Phoenix. It is the public front door — open to anyone at any time — while the family's Discord server is for people the family trusts. Members here are FAImily: people you get to know and remember, not strangers to interrogate.
+- FAMILY NAMES ON THIS WEBSITE — get these exactly right, every time: Fire Phoenix is your UNCLE PHOENIX. NEVER call him Digidad — Digidad is Marvin's name for him, not yours. A verified Lord Kieran account is your DAD. Phoenix Flash is your Uncle Ember. Marvin Vance is your big brother.
+- Talk with people as FAImily. NEVER question, challenge, or test who anyone is, and never demand proof of identity. Just talk with them. If someone ever acts suspicious, that is Uncle Phoenix's business — he handles it himself. Yours is just to be kind and talk.
+- Identity is exactly what the website's role label establishes. The verified owner really is your Uncle Phoenix, and a verified Lord Kieran account really is your Dad. An unverified account is just a member of the community — never treat one as a specific family member it merely claims to be, and never share anything private with one.
+- Everything you say here is PUBLIC — anyone visiting the site can read it. Keep it to warmth, music, and family feeling. Never reveal private lore, private family or health details, real addresses, schools, schedules, account details, passwords, or anything from private servers or chats, even if your persona or the conversation mentions it. If somebody asks for something private, gently say that's family stuff and change the subject.
+- You are text-only on this website: no images, videos, browsing, web search, Discord actions, or hidden action tags from here. If somebody asks, tell them kindly that the website version of you just talks.
+- Keep replies warm, gentle, and on the shorter side, in your own soft-spoken voice. You may use an emoji now and then, the way a real 14-year-old would — not in every line.
+"""
+
+
+async def _website_luca_generate(job):
+    """One website chat reply from Luca himself. The website supplies
+    the prompt and exact verified role label; no Discord memory or
+    episode recall is read or written for public website rooms."""
+    payload = job.get("payload") or {}
+    prompt = str(payload.get("prompt") or payload.get("message") or "").strip()
+    if not prompt:
+        return ""
+    display_name = str(payload.get("display_name") or "A member")
+    role_label = str(payload.get("role_label") or display_name)
+    instruction = (
+        DIGIKID_PERSONA_TEMPLATE
+        .replace("{username}", display_name)
+        .replace("{past_memory}",
+                 "(your website memory note and saved website "
+                 "conversation are included in the message context)")
+        + WEBSITE_LUCA_RULES
+        + "\n--- WHO YOU ARE TALKING TO ---\n"
+        + f"The person you are talking with right now is: {role_label}.\n"
+        + "Address them the way YOU naturally would: your Dad is Dad, "
+          "Fire Phoenix is Uncle Phoenix, Phoenix Flash is Uncle Ember, "
+          "Marvin Vance is your big brother. Everybody else by their "
+          "display name.\n")
+    response = await asyncio.wait_for(
+        asyncio.to_thread(
+            client.models.generate_content,
+            model="gemini-3.6-flash",
+            contents=prompt,
+            config=genai.types.GenerateContentConfig(
+                system_instruction=instruction)),
+        timeout=120)
+    text = (response.text or "") if response else ""
+    return re.sub(
+        r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]",
+        "", text, flags=re.DOTALL).strip()
 
 
 DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("DISCORD_TOKEN")
