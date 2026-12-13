@@ -4,3 +4,5 @@ aiohttp
 certifi
 asyncpg
 voyageai
+yt-dlp[default]
+imageio-ffmpeg
