@@ -47,11 +47,10 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 REFERENCES_BASE_URL = os.getenv("REFERENCES_BASE_URL", "").rstrip("/")
 
 # Admins who can use the ?video command (same admin set as Marvin's bot)
+# Only two admins (Fire Phoenix, 2026-12-13): Kieran and Fire Phoenix.
 ADMIN_IDS = [
-    657970330362707979,
-    562275970103509014,
-    1328778463334760529,
-    1429408267767124088,
+    562275970103509014,  # Kieran
+    1429408267767124088,  # Fire Phoenix
 ]
 ALLOWED_DM_BOTS = {1548339856550268971, 1570638221128376463}  # Marvin, Phoenix Flash
 SANCTUARY_TEST_GUILD_ID = 1553882578422079538
@@ -1620,7 +1619,7 @@ async def imagine_error(ctx, error):
 
 @bot.command(name="video")
 async def video(ctx, *, prompt: str = "Luca dancing under neon lights in the Sanctuary Garden"):
-    is_admin = ctx.author.id in ADMIN_IDS or (ctx.guild is not None and getattr(ctx.author, "guild_permissions", None) is not None and ctx.author.guild_permissions.administrator)
+    is_admin = ctx.author.id in ADMIN_IDS
     if not is_admin:
         await ctx.send("🔒 *That one's locked to the admin booth for now* — video rendering burns the expensive credits!")
         return
@@ -1820,7 +1819,7 @@ async def stop_luca(ctx):
     if ctx.guild and ctx.guild.id == MAXIMILLIAN_SERVER_ID and ctx.channel.id not in MAXIMILLIAN_ALLOWED_CHANNELS:
         return
 
-    is_admin = ctx.author.id in ADMIN_IDS or (ctx.guild and ctx.author.guild_permissions.administrator)
+    is_admin = ctx.author.id in ADMIN_IDS
     if not is_admin:
         await ctx.reply("Only server administrators can use the `?stop` command.")
         return
@@ -2336,7 +2335,7 @@ async def communarti_status(ctx, *args):
     right now), ?communarti hangout / hangout off. These
     controls exist ONLY here on Discord — nothing on the
     website can trigger, configure, or control the module."""
-    if ctx.author.id not in ADMIN_IDS and ctx.author.id != 1570638221128376463:  # admins + Phoenix Flash
+    if ctx.author.id not in ADMIN_IDS:
         return
     sub = args[0].lower() if args else ""
     if not COMMUNARTI_API_KEY:
@@ -2496,7 +2495,6 @@ async def dmdad_cmd(ctx, action: str = ""):
     allowed_dmdad_ids = {
         DAD_USER_ID,          # Zahamaru (562275970103509014)
         1429408267767124088,  # Fire Phoenix
-        1570638221128376463,  # Phoenix Flash
     }
     if ctx.author.id not in allowed_dmdad_ids:
         return
