@@ -18,6 +18,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import luca_watch
 import luca_website
+import luca_youtube
 
 # Helper function to check for supported media attachments
 def is_supported_file(attachment):
@@ -551,6 +552,23 @@ async def on_ready():
             log_activity=log_activity)
     except Exception as e:
         print(f"luca_watch setup error: {e}")
+    # Luca's YouTube reply system (2026-12-16): watches his own
+    # channel for future comments, safety-screens first, and drafts
+    # in his own voice; nothing posts until Fire Phoenix or Kieran
+    # approves a card. Dormant until its Railway variables and
+    # Kieran's YouTube authorization exist.
+    try:
+        await luca_youtube.setup(
+            bot,
+            get_pool=lambda: DB_POOL,
+            ai_client=client,
+            admin_ids=ADMIN_IDS,
+            log_activity=log_activity,
+            get_voyage_embedding=get_voyage_embedding,
+            vector_str=_vector_str,
+            time_context=_time_context)
+    except Exception as e:
+        print(f"luca_youtube setup error: {e}")
     global _communarti_started, _communarti_hangout_started
     if COMMUNARTI_API_KEY and not _communarti_started:
         _communarti_started = True
@@ -1012,15 +1030,18 @@ async def log_activity_event(message, is_dm):
     """Record a command Luca carried out (kind='activity') and post it to
     the activity feed: who ran it, where, and the full text."""
     user_name = message.author.display_name
-    await _record_conv("activity", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", message.author.id, user_name, user_message=message.content or "")
+    # A ?ytlink one-time code is recorded only as "[code hidden]",
+    # in the database and the activity feed alike.
+    command_text = luca_youtube.redacted_link_command(message.content or "")
+    await _record_conv("activity", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", message.author.id, user_name, user_message=command_text)
     where = "DM" if is_dm else f"#{getattr(message.channel, 'name', 'channel')}"
-    await log_activity(f"🛠️ **{user_name}** ran a command - {where} · {_now_et()}\n`{message.content}`")
+    await log_activity(f"🛠️ **{user_name}** ran a command - {where} · {_now_et()}\n`{command_text}`")
 
 async def log_message_event(message, is_dm):
     """Record one message sent to Luca (kind='message') and mirror it into
     the sender's own monitoring channel."""
     user_name = message.author.display_name
-    user_message = message.content or ""
+    user_message = luca_youtube.redacted_link_command(message.content or "")
     if not user_message and message.attachments:
         user_message = "[media attachment]"
     await _record_conv("message", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", message.author.id, user_name, user_message=user_message)
