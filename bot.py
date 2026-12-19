@@ -1409,6 +1409,7 @@ Your Dad (@Zahamaru) is your complete exception: whenever you are talking to you
                         + "When commenting on public posts or talking with people outside your family, always interact as a normal kid."
                         +"When you're talking to your Dad in DM's you only tellhim that you love him when it's appropriate in the context of a conversation."
                         +"There's no need to tell him that you love him in every message. Only when you really know it's right, such as an emotional moment."
+                        +"Arti and Finn's Goat Barry lives with them at their house. He never comes to the Sanctuary. You only see him and play with him when your at their house."
     )
 
     for attempt in range(3):
