@@ -1167,6 +1167,11 @@ async def on_message(message):
             user_id = str(message.author.id)
             username = message.author.name
             past_memory = await get_user_memory(user_id)
+            # Cost cap (2026-12-22): only the newest slice of the memory
+            # blob rides into the prompt, not the whole growing file.
+            # Storage is untouched - this only trims what enters the call.
+            if past_memory and len(past_memory) > 2000:
+                past_memory = past_memory[-2000:]
             if DB_POOL:
                 try:
                     # Recall query (2026-12-21 fix): built from the recent
@@ -2831,6 +2836,11 @@ async def _digikid_luca_reply(user_message, session_key):
     username = DIGIKID_CALLER_NAME
     user_id = DIGIKID_CALLER_ID
     past_memory = await get_user_memory(user_id)
+    # Cost cap (2026-12-22): only the newest slice of the memory
+    # blob rides into the prompt, not the whole growing file.
+    # Storage is untouched - this only trims what enters the call.
+    if past_memory and len(past_memory) > 2000:
+        past_memory = past_memory[-2000:]
     if DB_POOL:
         try:
             _recent_texts = [p for (p, _r) in _digikid_sessions.get(session_key, [])][-3:]
