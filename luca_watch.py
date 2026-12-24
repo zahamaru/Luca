@@ -62,6 +62,16 @@ unapproved link — is NOT in v1. v1's honesty is the in-the-moment
 line in the room plus the admins' card. The observe hook below
 never consumes the message; it only watches it go by.
 
+One-brain fix (2026-12-24): a COMPLETED watch now also writes
+itself into the short-term conversation history of the room it
+was watched in, through bot.py's own turn-recording helper
+(handed over in setup() as record_watch_turn): who asked, the
+video's title and canonical link, and the reply Luca posted.
+Later chat in that room therefore knows what he watched — the
+watch tool and the conversation are one brain. Unapproved links
+still leave no trace in his conversation: only a finished watch
+is recorded.
+
 bot.py glue (three narrow touches): `import luca_watch` at the
 top, one setup() call in on_ready, and one observe() call in
 on_message after the channel gates. Everything else lives here,
@@ -126,6 +136,10 @@ class _WatchRefusal(Exception):
 #   get_approvals_channel -> bot.py's approval-channel resolver
 #                            (memory-approval channel / #luca-activity)
 #   log_activity          -> bot.py's #luca-activity logger
+#   record_watch_turn     -> bot.py's conversation-history recorder
+#                            (optional; called after a completed
+#                            watch so the room's conversation knows
+#                            what Luca watched — the one-brain fix)
 # ------------------------------------------------------------------
 _cfg = {}
 _setup_done = False
@@ -1048,6 +1062,47 @@ async def _notify_failure(row, text):
 
 
 # ------------------------------------------------------------------
+# One-brain recording (2026-12-24): a completed watch becomes part
+# of the origin room's conversation, in the same shape as any
+# other turn there.
+# ------------------------------------------------------------------
+def _watch_request_text(row, note, part_index, full):
+    """The sharer's side of the conversation turn a completed watch
+    leaves behind: who shared what, with the canonical link, so the
+    room's history names the video exactly."""
+    label = PLATFORM_LABELS.get(row.get("platform") or "youtube", "video")
+    title = row["title"] or "an untitled video"
+    by = f" by {row['channel_name']}" if row["channel_name"] else ""
+    if full:
+        ask = f"asked you to watch this whole {label} video"
+    elif part_index > 0:
+        ask = f"asked you to watch the next part of this {label} video"
+    else:
+        ask = f"shared this {label} video for you to watch"
+    text = f"{ask}: \"{title}\"{by} — {row['url']}"
+    if note:
+        text += f" (note with the ask: {note})"
+    return text
+
+
+def _record_watch_conversation(row, note, part_index, full, posted_text):
+    """After a watch completes and Luca's reply has posted in the
+    origin room, write the watch into that room's conversation
+    history through bot.py's own turn recorder (setup() config), so
+    later chat there knows what he watched. Best-effort — a
+    recording failure never breaks a watch."""
+    recorder = _cfg.get("record_watch_turn")
+    if recorder is None:
+        return
+    try:
+        recorder(row["origin_channel_id"], row["sharer_name"],
+                 _watch_request_text(row, note, part_index, full),
+                 posted_text)
+    except Exception as e:
+        print(f"luca_watch conversation record error: {e}")
+
+
+# ------------------------------------------------------------------
 # The watch itself
 # ------------------------------------------------------------------
 async def _run_watch(watch_id, full=False, note=None):
@@ -1188,14 +1243,14 @@ async def _run_watch(watch_id, full=False, note=None):
         except Exception:
             origin_message = None
     if reply_text:
-        await _send_long(channel, reply_text, reply_to=origin_message)
+        posted_text = reply_text
+        await _send_long(channel, posted_text, reply_to=origin_message)
     else:
         # His brain stumbled after a good watch — hand the room the
         # watcher's account plainly rather than silence.
-        await _send_long(
-            channel,
-            f"📺 I watched **{title}**! Here's what I saw:\n\n{account}",
-            reply_to=origin_message)
+        posted_text = f"📺 I watched **{title}**! Here's what I saw:\n\n{account}"
+        await _send_long(channel, posted_text, reply_to=origin_message)
+    _record_watch_conversation(row, note, part_index, full, posted_text)
     try:
         await _cfg["log_activity"](
             f"📺 Luca watched '{title}' on {label}"
@@ -1486,7 +1541,7 @@ async def _watch_command(ctx, *, args=""):
 # once, while card views are re-registered every time.
 # ------------------------------------------------------------------
 async def setup(bot, *, get_pool, ai_client, system_instruction, admin_ids,
-                get_approvals_channel, log_activity):
+                get_approvals_channel, log_activity, record_watch_turn=None):
     global _setup_done
     _cfg.update({
         "bot": bot,
@@ -1496,6 +1551,7 @@ async def setup(bot, *, get_pool, ai_client, system_instruction, admin_ids,
         "admin_ids": admin_ids,
         "get_approvals_channel": get_approvals_channel,
         "log_activity": log_activity,
+        "record_watch_turn": record_watch_turn,
     })
     if not await _ensure_tables():
         print("luca_watch: tables unavailable, setup deferred")
