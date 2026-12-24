@@ -549,7 +549,8 @@ async def on_ready():
             system_instruction=LUCA_WATCH_VOICE,
             admin_ids=ADMIN_IDS,
             get_approvals_channel=_get_watch_approvals_channel,
-            log_activity=log_activity)
+            log_activity=log_activity,
+            record_watch_turn=_record_watch_turn)
     except Exception as e:
         print(f"luca_watch setup error: {e}")
     # Luca's YouTube reply system (2026-12-16): watches his own
@@ -639,6 +640,27 @@ QUIET_TIMEOUT_SECONDS = 600  # 10 minutes
 # (speaker_name, text, is_luca). Capped so prompts stay lean.
 conversation_history = {}
 CONVERSATION_HISTORY_TURNS = 24  # individual messages kept per channel
+
+def _record_watch_turn(channel_id, sharer_name, request_text, reply_text):
+    """Record a completed ?watch in the short-term conversation
+    history (the one-brain watch fix, 2026-12-24). luca_watch calls
+    this through its setup() config after a watch finishes and Luca's
+    reply has posted in the room, so the watch lands in the very same
+    history on_message reads back when building his next reply -
+    afterwards he KNOWS what he watched in that room, instead of the
+    watch living in a separate brain. Mirrors the turn recording at
+    the end of on_message exactly (same tuple shape, same 1000-char
+    trim, same cap). Best-effort, like all recording: a failure here
+    never breaks a watch."""
+    try:
+        _hist = conversation_history.setdefault(channel_id, [])
+        if request_text and request_text.strip():
+            _hist.append((sharer_name, request_text.strip()[:1000], False))
+        if reply_text and reply_text.strip():
+            _hist.append(("Luca", reply_text.strip()[:1000], True))
+        del _hist[:-CONVERSATION_HISTORY_TURNS]
+    except Exception as e:
+        print(f"Watch turn record error: {e}")
 # Episode recall tuning (2026-12-21): pgvector <=> is cosine distance -
 # 0 is identical, higher is less related. Past this distance a "match"
 # is too weak to inject. Previously the top 5 were injected no matter
