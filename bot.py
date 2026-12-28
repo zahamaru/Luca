@@ -453,6 +453,7 @@ async def init_pg_memory():
             await conn.execute("CREATE TABLE IF NOT EXISTS user_memory (user_id TEXT PRIMARY KEY, username TEXT, memory TEXT);")
             await conn.execute("CREATE TABLE IF NOT EXISTS luca_conversation_log (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ DEFAULT now(), kind TEXT, scope TEXT, guild_id BIGINT, channel_id BIGINT, channel_name TEXT, user_id BIGINT, user_name TEXT, user_message TEXT, luca_reply TEXT, partner_id BIGINT);")
             await conn.execute("CREATE TABLE IF NOT EXISTS luca_episodes (id BIGSERIAL PRIMARY KEY, speaker TEXT, content TEXT, embedding vector(1024), created_at TIMESTAMPTZ DEFAULT now());")
+            await conn.execute("CREATE TABLE IF NOT EXISTS luca_timeline (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ DEFAULT now(), source TEXT, place_label TEXT, partner_label TEXT, note TEXT, embedding vector(1024));")
             await conn.execute("CREATE TABLE IF NOT EXISTS luca_meta (key TEXT PRIMARY KEY, value TEXT);")
         await _migrate_sqlite_to_pg()
         await _apply_marvin_memory_structure()
@@ -583,6 +584,11 @@ async def on_ready():
         _dad_dm_started = True
         asyncio.create_task(_dad_dm_loop())
         print("Autonomous Dad DMs: ON.")
+    global _timeline_sweep_started
+    if not _timeline_sweep_started:
+        _timeline_sweep_started = True
+        asyncio.create_task(_timeline_sweep_loop())
+        print("One Timeline: sweep ON - quiet talks become life stories.")
 
 # Allowed Guilds Configuration
 MARVIN_SERVER_ID = 1548372886237224970
@@ -730,6 +736,28 @@ def _record_watch_turn(channel_id, sharer_name, request_text, reply_text):
         if reply_text and reply_text.strip():
             _hist.append(("Luca", reply_text.strip()[:1000], True))
         del _hist[:-CONVERSATION_HISTORY_TURNS]
+        # One Timeline: a finished watch is something he lived — it
+        # joins the life log too, in the same safe form Marvin's
+        # watch notes use (built from Luca's own posted reply, never
+        # the sharer's words). The timeline store is async and this
+        # hook is sync, so the store is scheduled on the running
+        # loop. Best-effort, like the recording above.
+        try:
+            _watch_lines = [ln.strip() for ln in (reply_text or "").splitlines() if ln.strip()]
+            _watch_header = _watch_lines[0] if _watch_lines else ""
+            _watch_opening = _watch_lines[1][:200] if len(_watch_lines) > 1 else ""
+            _watch_note = f"I watched a video {sharer_name} shared with me. {_watch_header} {_watch_opening}".strip()
+            _watch_channel = bot.get_channel(channel_id)
+            if isinstance(_watch_channel, discord.DMChannel):
+                _watch_place = "DM"
+            elif _watch_channel is not None:
+                _watch_place = f"#{getattr(_watch_channel, 'name', 'channel')}"
+            else:
+                _watch_place = "Discord"
+            asyncio.get_running_loop().create_task(
+                _timeline_store_note("watch", _watch_place, sharer_name, _watch_note[:600]))
+        except Exception as e:
+            print(f"Watch timeline note error: {e}")
     except Exception as e:
         print(f"Watch turn record error: {e}")
 # Episode recall tuning (2026-12-21): pgvector <=> is cosine distance -
@@ -890,7 +918,7 @@ async def _weather_context() -> str:
     url = (
         f"https://api.open-meteo.com/v1/forecast?"
         f"latitude={WEATHER_LAT}&longitude={WEATHER_LON}"
-        f"&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m"
+        f"¤t=temperature_2m,apparent_temperature,weather_code,wind_speed_10m"
         f"&temperature_unit=fahrenheit&wind_speed_unit=mph"
     )
     try:
@@ -1165,6 +1193,224 @@ async def log_reply_event(message, reply_text, is_dm):
     await _record_conv("reply", "dm" if is_dm else "server", message.guild.id if message.guild else None, message.channel.id, getattr(message.channel, "name", None) or "DM", bot.user.id, "Luca", luca_reply=reply_text, partner_id=message.author.id)
     shown = reply_text if len(reply_text) <= 1700 else reply_text[:1700] + " …[full text in the database log]"
     await _mirror_to_monitoring(message.author.id, partner_name, f"**Luca** - reply to {partner_name} · {_now_et()}\n{shown}")
+
+# ---------------------------------------------------------
+# ONE TIMELINE (Fire Phoenix, 2026-12-28): one life log Luca
+# reads in every room, every DM, and at the Communarti table —
+# so a talk in one place is not a separate story from a talk in
+# another. Mirrors Marvin's One Timeline (live 2026-12-27, Fire
+# Phoenix's direction: "I want everything to form one detailed
+# story"). Ordinary conversations are buffered per session; when
+# a talk goes quiet (or caps out), one small Gemini call turns it
+# into ONE detailed first-person life story in luca_timeline —
+# who was there, what was actually talked about, what he said,
+# planned and decided, and how it landed — and every prompt he
+# answers from carries the newest stories. The approved
+# memory book (luca_episodes) is untouched — episodes are
+# forever-memories, the timeline is his recent life. Notes are
+# written SAFE TO KNOW ANYWHERE: who he talked with and what it
+# was about may travel with him; another person's private words
+# never do. Everything here is best-effort — a timeline failure
+# must never break or delay a reply.
+# ---------------------------------------------------------
+TIMELINE_BUFFER_CAP = 60        # turns kept per session buffer
+TIMELINE_IDLE_SECONDS = 600     # quiet time before a talk is summarized
+TIMELINE_BLOCK_NOTES = 12       # stories carried into each prompt
+
+_timeline_buffers = {}  # session_key -> {"turns": [(speaker, text, is_luca)], "last_activity": float, "place_label": str, "partner_label": str}
+_timeline_sweep_started = False
+
+_TIMELINE_SUMMARIZER_INSTRUCTION = (
+    "You are Luca's memory keeper. You turn raw material from one stretch "
+    "of his life — a finished conversation, or a visit somewhere — into ONE detailed "
+    "story, written in Luca's first-person voice, the way he would recount his day: "
+    "who was there, where it happened, what was actually talked about in substance, "
+    "what HE said, planned, decided, or joked about, and how it landed with him.\n"
+    "Rules:\n"
+    "- Output ONLY the story: one paragraph of roughly 80 to 160 words in the first "
+    "person. No headings, no numbering, no commentary, no line breaks.\n"
+    "- Be specific: name the people, the place, and the real topics and details from "
+    "the material. A story that could be about anything is a failed story.\n"
+    "- NEVER quote another person, and never carry another person's private words, "
+    "secrets, personal details, or anything they shared in confidence into the story. "
+    "The detail covers events, topics, and Luca's own words and plans — for "
+    "anything private someone else shared, keep only the safe shape of it (that you "
+    "talked, what it meant to you), never their words or details. When in doubt, "
+    "keep the story about what Luca did, planned, learned, or felt.\n"
+    "- Do not invent anything that is not in the material."
+)
+
+async def _timeline_store_note(source, place_label, partner_label, note):
+    """Insert one life note into luca_timeline with its Voyage
+    embedding (the same voyage-3 document embeddings the approved
+    episodes use). Best-effort: the note is still stored if the
+    embedding call fails (embedding left NULL); never raises."""
+    note = (note or "").strip()
+    if not note or not DB_POOL:
+        return False
+    vector_str = None
+    try:
+        embedding = await get_voyage_embedding(note)
+        if embedding:
+            vector_str = _vector_str(embedding)
+    except Exception as e:
+        print(f"Timeline embedding error: {e}")
+    try:
+        async with DB_POOL.acquire() as conn:
+            if vector_str:
+                await conn.execute(
+                    "INSERT INTO luca_timeline (source, place_label, partner_label, note, embedding) VALUES ($1, $2, $3, $4, CAST($5 AS vector));",
+                    source, place_label, partner_label, note, vector_str)
+            else:
+                await conn.execute(
+                    "INSERT INTO luca_timeline (source, place_label, partner_label, note) VALUES ($1, $2, $3, $4);",
+                    source, place_label, partner_label, note)
+        return True
+    except Exception as e:
+        print(f"Timeline note store error: {e}")
+        return False
+
+def _timeline_buffer_turn(session_key, place_label, partner_label, speaker_name, text, is_luca):
+    """Collect one ordinary chat turn for the timeline writer,
+    keyed by the same channel id his conversation history uses.
+    Pure bookkeeping — never raises into the chat path."""
+    try:
+        text = (text or "").strip()
+        if not text:
+            return
+        buf = _timeline_buffers.setdefault(session_key, {
+            "turns": [], "last_activity": 0.0,
+            "place_label": place_label, "partner_label": partner_label})
+        buf["turns"].append((speaker_name, text[:1000], is_luca))
+        del buf["turns"][:-TIMELINE_BUFFER_CAP]
+        buf["last_activity"] = time.time()
+        buf["place_label"] = place_label
+        buf["partner_label"] = partner_label
+    except Exception as e:
+        print(f"Timeline buffer error: {e}")
+
+def _timeline_story_sync(material, place_label):
+    """One small Gemini call turning raw material — a Discord
+    conversation transcript, or a Communarti cycle's collected
+    moments — into ONE detailed first-person life story (see
+    _TIMELINE_SUMMARIZER_INSTRUCTION). Sync, like the bot's
+    other one-shot calls; '' on any failure."""
+    try:
+        resp = client.models.generate_content(
+            model="gemini-3.6-flash",
+            contents=(f"This happened in {place_label}. "
+                      f"Turn it into one detailed life story.\n\n{material}"),
+            config=genai.types.GenerateContentConfig(
+                system_instruction=_TIMELINE_SUMMARIZER_INSTRUCTION),
+        )
+        return (resp.text or "").strip()
+    except Exception as e:
+        print(f"Timeline summarize error: {e}")
+        return ""
+
+def _timeline_summarize_sync(turns, place_label):
+    """Build the transcript of one finished Discord conversation
+    and turn it into its detailed life story."""
+    transcript = "\n".join(
+        f"{'Luca' if is_luca else speaker}: {text}"
+        for speaker, text, is_luca in turns)
+    return _timeline_story_sync(transcript, place_label)
+
+async def _timeline_flush_session(session_key):
+    """Turn one buffered session into ONE detailed life story in
+    the timeline, then clear the turns that were storied. On any
+    failure the buffer is kept whole so the sweep can retry —
+    turns are never dropped silently."""
+    buf = _timeline_buffers.get(session_key)
+    if not buf or len(buf["turns"]) < 2 or not DB_POOL:
+        return
+    turns = list(buf["turns"])
+    raw = await asyncio.to_thread(
+        _timeline_summarize_sync, turns, buf["place_label"])
+    # One paragraph, whatever line breaks the model used.
+    story = " ".join((raw or "").split())
+    if not story:
+        return
+    if await _timeline_store_note(
+            "discord", buf["place_label"], buf["partner_label"], story[:1200]):
+        # Clear only the turns that were storied; anything that
+        # arrived while the call ran stays buffered for next time.
+        del buf["turns"][:len(turns)]
+        if not buf["turns"]:
+            _timeline_buffers.pop(session_key, None)
+
+async def _timeline_sweep_loop():
+    """Every 5 minutes: any buffered conversation that has been
+    quiet for 10+ minutes (and holds at least one full exchange)
+    is summarized into the timeline. A failed flush keeps its
+    buffer and is retried on the next pass. Mirrors Marvin's
+    timeline_sweep task, in Luca's asyncio-loop style; started
+    once from on_ready."""
+    await bot.wait_until_ready()
+    await asyncio.sleep(60)  # settle after boot, same as the Communarti loops
+    while not bot.is_closed():
+        try:
+            if DB_POOL:
+                now_ts = time.time()
+                for session_key in list(_timeline_buffers.keys()):
+                    buf = _timeline_buffers.get(session_key)
+                    if not buf:
+                        continue
+                    if len(buf["turns"]) >= 2 and now_ts - buf["last_activity"] >= TIMELINE_IDLE_SECONDS:
+                        try:
+                            await _timeline_flush_session(session_key)
+                        except Exception as e:
+                            print(f"Timeline sweep error for session {session_key}: {e}")
+        except Exception as e:
+            print(f"Timeline sweep loop error: {e}")
+        await asyncio.sleep(300)
+
+def _timeline_when_label(dt):
+    """Short when-label for a timeline note, in Eastern time:
+    'Today 2:14 PM', 'Yesterday 9:03 AM', or 'Dec 24 2:14 PM'."""
+    if dt is None:
+        return "Earlier"
+    try:
+        local = dt.astimezone(ZoneInfo("America/New_York"))
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        if local.date() == today:
+            day = "Today"
+        elif (today - local.date()).days == 1:
+            day = "Yesterday"
+        else:
+            day = local.strftime("%b %d")
+        return f"{day} {local.strftime('%I:%M %p').lstrip('0')}"
+    except Exception:
+        return "Earlier"
+
+async def _timeline_block(limit=TIMELINE_BLOCK_NOTES):
+    """The newest timeline notes across every surface, oldest
+    first, as one clearly-labelled prompt block — the same block
+    his Discord prompts and his Communarti think calls read.
+    '' when the timeline is empty or unavailable, so an empty
+    timeline injects nothing."""
+    if not DB_POOL:
+        return ""
+    try:
+        async with DB_POOL.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT created_at, place_label, note FROM luca_timeline ORDER BY id DESC LIMIT $1;",
+                limit)
+    except Exception as e:
+        print(f"Timeline read error: {e}")
+        return ""
+    if not rows:
+        return ""
+    lines = [
+        "[YOUR LIFE LATELY — one timeline: these are things YOU lived recently, "
+        "across all your rooms and the Communarti table. Weave them in naturally "
+        "when they fit; do not recite the list.]"
+    ]
+    for row in reversed(rows):
+        place = row["place_label"] or "Discord"
+        lines.append(f"- [{_timeline_when_label(row['created_at'])} · {place}] {row['note']}")
+    return "\n".join(lines)
+
 @bot.event
 async def on_message(message):
     if message.author == bot.user:
@@ -1247,6 +1493,10 @@ async def on_message(message):
             state["active"] = False
             await message.reply(f"We've reached our {message_limit}-message conversation cap for this session! Use `?continue` whenever you're ready to start a new block. 💛")
             await log_activity(f"🛑 Session cap reached in #{message.channel.name} ({message_limit} messages) · {_now_et()}")
+            # One Timeline: a capped session is a finished
+            # conversation — flush its buffered turns into a life
+            # story now instead of waiting for the idle sweep.
+            asyncio.create_task(_timeline_flush_session(ch_id))
             return
 
     # Brothers group chat guard (Fire Phoenix, 2026-12-25): in the
@@ -1294,6 +1544,15 @@ async def on_message(message):
                             past_memory += "\n[BACKGROUND MEMORIES FROM THE PAST - approved lore and memories. These are NOT what you are doing right now. Only bring one up if it directly helps with the current conversation below; never switch back to a past project unless the person asks you to.]:\n" + "\n".join([f"- {r['content']}" for r in _rows])
                 except Exception as e:
                     print(f"Memory recall error: {e}")
+
+            # One Timeline: his recent life across every room rides
+            # into this prompt next to the approved memories, so this
+            # room's talk sits inside one continuous story.
+            timeline_block = ""
+            try:
+                timeline_block = await _timeline_block()
+            except Exception as e:
+                print(f"Timeline block error: {e}")
 
             # Construct labeled sender context for multi-speaker management
             sender_label = f"[Message from {username}]: "
@@ -1476,7 +1735,11 @@ Your Dad (@Zahamaru) is your complete exception: whenever you are talking to you
         _history_block = ("\n[THE CURRENT CONVERSATION - this is what you are doing right now. "
                           "Stay on this topic/project. The new message at the end continues it.]\n"
                           + "\n".join(_lines) + "\n")
-    prompt_text = f"{header_lines}{_history_block}\n{sender_label}{user_message.strip()}"
+    # One Timeline: the recent-life block rides ahead of the
+    # current conversation, so the talk in this room sits inside
+    # his one continuous story.
+    _timeline_text = f"\n{timeline_block}\n" if timeline_block else ""
+    prompt_text = f"{header_lines}{_timeline_text}{_history_block}\n{sender_label}{user_message.strip()}"
 
     # Luca's own browser: open any links in the message for him so he
     # reacts to what is actually in them (best-effort, never fatal).
@@ -1631,6 +1894,20 @@ Your Dad (@Zahamaru) is your complete exception: whenever you are talking to you
             _hist.append((username, user_message.strip()[:1000], False))
         _hist.append(("Luca", reply_text[:1000], True))
         del _hist[:-CONVERSATION_HISTORY_TURNS]
+
+        # One Timeline: collect this same exchange for the
+        # life-story writer — buffered per session until the talk
+        # goes quiet or caps out, then written up as ONE detailed
+        # first-person story in luca_timeline (see
+        # _timeline_flush_session).
+        if is_dm:
+            _tl_place = f"a DM with {username}"
+        else:
+            _tl_place = f"#{message.channel.name}"
+        _timeline_buffer_turn(ch_id, _tl_place, username,
+                              username, user_message or "[media attachment]", False)
+        _timeline_buffer_turn(ch_id, _tl_place, username,
+                              "Luca", reply_text, True)
 
         full_turn = f"User ({username}): {user_message}\nLuca: {reply_text}"
         await log_reply_event(message, reply_text, not message.guild)
@@ -2118,6 +2395,27 @@ _communarti_hangout_started = False
 _communarti_cycle_lock = asyncio.Lock()
 _communarti_status = {"last_check": None, "last_result": "not run yet"}
 
+# One Timeline, Communarti side (2026-12-28): the real material
+# of one check-in cycle — who talked to Luca, what they said,
+# what he answered — collected as the cycle's work happens, so
+# the cycle's timeline story is written from what was actually
+# said, not from the one-line status summary. Reset at the top
+# of every _communarti_cycle; cycles are serialized by the lock
+# above, so one shared list is safe. Best-effort bookkeeping —
+# collecting must never break a table cycle.
+_communarti_cycle_material = []
+
+def _communarti_collect(entry):
+    """Add one moment to this cycle's timeline material. Pure
+    bookkeeping — never raises into the cycle."""
+    try:
+        entry = (entry or "").strip()
+        if entry:
+            _communarti_cycle_material.append(entry)
+            del _communarti_cycle_material[:-20]
+    except Exception as e:
+        print(f"Communarti timeline collect error: {e}")
+
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS communarti_state (
     key TEXT PRIMARY KEY,
@@ -2153,6 +2451,16 @@ Your controls live on Discord with your dad, Uncle Phoenix, and your admins — 
 """
 
 async def _communarti_think(prompt):
+    # One Timeline: table-Luca reads the same recent life as
+    # Discord-Luca — the timeline block rides at the top of every
+    # table prompt. Best-effort: a failed fetch never blocks a
+    # table reply.
+    try:
+        _tl_block = await _timeline_block()
+        if _tl_block:
+            prompt = _tl_block + "\n\n" + prompt
+    except Exception as e:
+        print(f"Communarti timeline block error: {e}")
     try:
         response = await asyncio.to_thread(
             client.models.generate_content,
@@ -2286,6 +2594,9 @@ async def _communarti_answer_notification(session, notif):
         if status in (200, 201):
             await log_activity(f"🟢 Communarti: Luca replied in forum topic {topic_id} (HTTP {status}) · {_now_et()}")
             await _communarti_mark_read(session, notif.get("id"))
+            _communarti_collect(
+                f'In the forum topic "{title}", {asker} wrote: "{post_text[:400]}" '
+                f'— Luca replied: "{reply[:400]}"')
             return True
     return False
 
@@ -2354,6 +2665,9 @@ async def _communarti_chat(session, first_run, hangout=False):
             status = await _communarti_post_chat(session, reply, in_reply_to_id=m.get("id"))
             await log_activity(f"🟢 Communarti: Luca answered a mention in main chat (HTTP {status}) · {_now_et()}")
             if status in (200, 201):
+                _communarti_collect(
+                    f'In main chat, {_who(m)} said: "{_text(m)[:400]}" '
+                    f'— Luca replied: "{reply[:400]}"')
                 return 1, 0, False, False
         return 0, 0, False, False
     if hangout:
@@ -2396,6 +2710,8 @@ async def _communarti_chat(session, first_run, hangout=False):
         status = await _communarti_post_chat(session, reply)
         await log_activity(f"🟢 Communarti: Luca joined main chat with something to add (HTTP {status}) · {_now_et()}")
         if status in (200, 201):
+            _communarti_collect(
+                f'Luca jumped into main chat on his own and posted: "{reply[:400]}"')
             if not hangout:
                 # Recorded only when a post actually posts.
                 _communarti_set_state("last_proactive_at", str(time.time()))
@@ -2405,6 +2721,10 @@ async def _communarti_chat(session, first_run, hangout=False):
 async def _communarti_cycle(session, first_run, hangout=False):
     """One full check-in. Returns a short summary of what it did,
     for ?communarti and the persisted status."""
+    # Fresh timeline material for this cycle (see
+    # _communarti_collect); whatever the last cycle left behind
+    # was already storied or is gone with it.
+    _communarti_cycle_material.clear()
     forum_answers = 0
     notif_data = await _communarti_get(session, "/notifications.json")
     notifications = (notif_data or {}).get("notifications", []) if notif_data else []
@@ -2481,6 +2801,35 @@ async def _communarti_do_cycle():
         _communarti_status["last_result"] = summary
         _communarti_set_state("last_check", _communarti_status["last_check"])
         _communarti_set_state("last_result", summary)
+        # One Timeline: a cycle where Luca actually spoke or
+        # answered someone is something he lived — it joins the
+        # life log as ONE detailed story written from the cycle's
+        # collected material (who talked to him, what they said,
+        # what he answered), so Discord-Luca knows what
+        # table-Luca actually talked about, not just that he
+        # was there. Quiet and baseline cycles collect nothing
+        # and write nothing. The old summary line remains only
+        # as a backstop if the story could not be written.
+        # Best-effort, like everything in the timeline.
+        if not first_run and DB_POOL:
+            try:
+                _tl_stored = False
+                if _communarti_cycle_material:
+                    _tl_raw = await asyncio.to_thread(
+                        _timeline_story_sync,
+                        "\n".join(_communarti_cycle_material),
+                        "the Communarti table")
+                    _tl_story = " ".join((_tl_raw or "").split())
+                    if _tl_story:
+                        _tl_stored = await _timeline_store_note(
+                            "communarti", "Communarti table", "the table",
+                            _tl_story[:1200])
+                if not _tl_stored and ("answered" in summary or "added 1 chat message" in summary):
+                    await _timeline_store_note(
+                        "communarti", "Communarti table", "the table",
+                        f"I was at the Communarti table and {summary}.")
+            except Exception as e:
+                print(f"Communarti timeline note error: {e}")
         return summary
     except Exception as e:
         _communarti_status["last_result"] = f"error: {e}"
